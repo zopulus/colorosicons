@@ -1,0 +1,36 @@
+# Gradle & Kotlin build outputs
+.gradle/
+.kotlin/
+build/
+**/build/
+
+# Local SDK / environment paths
+local.properties
+
+# Android Studio / IntelliJ IDEA
+.idea/
+*.iml
+.cxx/
+captures/
+.externalNativeBuild/
+
+# Logs & crash dumps
+*.log
+hs_err_pid*
+replay_pid*
+
+# Built packages (publish via GitHub Releases instead of committing to git)
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Keep unified public self-signing keys required for clean builds & non-root icon pack self-update
+!app/cosicons.jks
+!app/src/main/assets/self_signer.pk8
+!app/src/main/assets/self_signer.der
+!gradle/wrapper/gradle-wrapper.jar

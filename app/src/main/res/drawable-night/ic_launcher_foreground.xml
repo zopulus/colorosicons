@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="240"
+    android:viewportHeight="240">
+
+    <!-- Left 1x2 Bento Capsule (Luminous Sky-Indigo for Dark Bg) -->
+    <path android:pathData="M88,74 H100 A14,14 0 0 1 114,88 V152 A14,14 0 0 1 100,166 H88 A14,14 0 0 1 74,152 V88 A14,14 0 0 1 88,74 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="94"
+                android:startY="74"
+                android:endX="94"
+                android:endY="166">
+                <item android:offset="0" android:color="#60A5FA" />
+                <item android:offset="1" android:color="#4F46E5" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Capsule Inner Top Circular Dot (Dark Recess) -->
+    <path
+        android:fillColor="#0F1116"
+        android:fillAlpha="0.56"
+        android:pathData="M94,86.2 A8.8,8.8 0 1 1 94,103.8 A8.8,8.8 0 1 1 94,86.2 Z" />
+
+    <!-- Capsule Inner Bottom Pill (Luminous Accent) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.56"
+        android:pathData="M89.5,135 H98.5 A5.5,5.5 0 0 1 104,140.5 V146.5 A5.5,5.5 0 0 1 98.5,152 H89.5 A5.5,5.5 0 0 1 84,146.5 V140.5 A5.5,5.5 0 0 1 89.5,135 Z" />
+
+    <!-- Bottom-Right 1x1 Bento Block (Glowing Aqua-Cyan) -->
+    <path android:pathData="M139,126 H153 A13,13 0 0 1 166,139 V153 A13,13 0 0 1 153,166 H139 A13,13 0 0 1 126,153 V139 A13,13 0 0 1 139,126 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="126"
+                android:startY="126"
+                android:endX="166"
+                android:endY="166">
+                <item android:offset="0" android:color="#67E8F9" />
+                <item android:offset="1" android:color="#0EA5E9" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Top-Right Single 4-Point AI Sparkle Star (Crisp Ice-White to Periwinkle Glow) -->
+    <path android:pathData="M146,70.5 C147.6,85.8 154.2,92.4 169.5,94 C154.2,95.6 147.6,102.2 146,117.5 C144.4,102.2 137.8,95.6 122.5,94 C137.8,92.4 144.4,85.8 146,70.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="128"
+                android:startY="70"
+                android:endX="164"
+                android:endY="116">
+                <item android:offset="0" android:color="#FFFFFF" />
+                <item android:offset="0.55" android:color="#C7D2FE" />
+                <item android:offset="1" android:color="#93C5FD" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

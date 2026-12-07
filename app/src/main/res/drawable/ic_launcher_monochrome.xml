@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="240"
+    android:viewportHeight="240">
+
+    <!-- 3-Tier Tonal Monochrome Silhouette (Candidate A, Single Star, Circular-Icon Safe Zone) -->
+
+    <!-- Tier 2 (0.88 alpha): Left 1x2 Bento Capsule with EvenOdd Inner Dot Cutout -->
+    <path
+        android:fillColor="#000000"
+        android:fillAlpha="0.88"
+        android:fillType="evenOdd"
+        android:pathData="M88,74 H100 A14,14 0 0 1 114,88 V152 A14,14 0 0 1 100,166 H88 A14,14 0 0 1 74,152 V88 A14,14 0 0 1 88,74 Z M94,86.2 A8.8,8.8 0 1 0 94,103.8 A8.8,8.8 0 1 0 94,86.2 Z" />
+
+    <!-- Tier 3 (0.46 alpha): Bottom-Right 1x1 Bento Block -->
+    <path
+        android:fillColor="#000000"
+        android:fillAlpha="0.46"
+        android:pathData="M139,126 H153 A13,13 0 0 1 166,139 V153 A13,13 0 0 1 153,166 H139 A13,13 0 0 1 126,153 V139 A13,13 0 0 1 139,126 Z" />
+
+    <!-- Tier 1 (1.0 alpha): Top-Right Single 4-Point AI Sparkle Star -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M146,70.5 C147.6,85.8 154.2,92.4 169.5,94 C154.2,95.6 147.6,102.2 146,117.5 C144.4,102.2 137.8,95.6 122.5,94 C137.8,92.4 144.4,85.8 146,70.5 Z" />
+</vector>
