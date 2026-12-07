@@ -1178,30 +1178,34 @@ private fun CloudPreviewTile(
         contentAlignment = Alignment.Center,
     ) {
         if (mode == IconTargetMode.ART_PLUS) {
-            val bgImg = remember(bgBitmap) { bgBitmap.asImageBitmap() }
-            Image(
-                bitmap = bgImg,
-                contentDescription = null,
-                contentScale = contentScale,
-                modifier = Modifier.fillMaxSize(),
-            )
+            val bgImg = remember(bgBitmap) { bgBitmap.takeIf { !it.isRecycled }?.asImageBitmap() }
+            if (bgImg != null) {
+                Image(
+                    bitmap = bgImg,
+                    contentDescription = null,
+                    contentScale = contentScale,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
 
-        val fgImg = remember(fgBitmap) { fgBitmap.asImageBitmap() }
-        Image(
-            bitmap = fgImg,
-            contentDescription = null,
-            contentScale = contentScale,
-            colorFilter = if (mode == IconTargetMode.MONET) ColorFilter.tint(monetFg) else null,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    val sc = (liveRatioProvider() / baseRatio).coerceIn(0.60f, 1.60f)
-                    scaleX = sc
-                    scaleY = sc
-                    transformOrigin = TransformOrigin.Center
-                },
-        )
+        val fgImg = remember(fgBitmap) { fgBitmap.takeIf { !it.isRecycled }?.asImageBitmap() }
+        if (fgImg != null) {
+            Image(
+                bitmap = fgImg,
+                contentDescription = null,
+                contentScale = contentScale,
+                colorFilter = if (mode == IconTargetMode.MONET) ColorFilter.tint(monetFg) else null,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val sc = (liveRatioProvider() / baseRatio).coerceIn(0.60f, 1.60f)
+                        scaleX = sc
+                        scaleY = sc
+                        transformOrigin = TransformOrigin.Center
+                    },
+            )
+        }
     }
 }
 
@@ -1376,20 +1380,22 @@ private fun ChatMessageBubble(
                                 IconTargetMode.ART_PLUS -> snap.bundle.artPreview240
                                 IconTargetMode.MONET -> snap.bundle.monoViewport190
                             }
-                            val thumbImg = remember(thumb) { thumb.asImageBitmap() }
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(iconShapes.icon1x1)
-                                    .background(if (message.mode == IconTargetMode.MONET) Color(0xFF262D35) else Color.Transparent),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Image(
-                                    bitmap = thumbImg,
-                                    contentDescription = null,
-                                    colorFilter = if (message.mode == IconTargetMode.MONET) ColorFilter.tint(Color(0xFFB8CFE8)) else null,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
+                            val thumbImg = remember(thumb) { thumb.takeIf { !it.isRecycled }?.asImageBitmap() }
+                            if (thumbImg != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(iconShapes.icon1x1)
+                                        .background(if (message.mode == IconTargetMode.MONET) Color(0xFF262D35) else Color.Transparent),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Image(
+                                        bitmap = thumbImg,
+                                        contentDescription = null,
+                                        colorFilter = if (message.mode == IconTargetMode.MONET) ColorFilter.tint(Color(0xFFB8CFE8)) else null,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
                             }
                         }
                         Column(modifier = Modifier.weight(1f, fill = false)) {

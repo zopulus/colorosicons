@@ -5,7 +5,7 @@
 面向 ColorOS / OxygenOS / Realme UI 的第三方应用图标生成、横幅剥离与重绘工具
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.0-0066CC?style=flat-square" width="84" height="20" align="middle" alt="Release">&nbsp;
+  <img src="https://img.shields.io/badge/release-v1.1-0066CC?style=flat-square" width="84" height="20" align="middle" alt="Release">&nbsp;
   <img src="https://img.shields.io/badge/Android-13%2B-3DDC84?style=flat-square&logo=android&logoColor=white" width="103" height="20" align="middle" alt="Android 13+">&nbsp;
   <img src="https://img.shields.io/badge/arch-arm64--v8a-555555?style=flat-square" width="104" height="20" align="middle" alt="arm64-v8a">&nbsp;
   <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" width="78" height="20" align="middle" alt="License">
@@ -19,7 +19,7 @@
 
 在 ColorOS 系系统中开启暗色图标、ART+ 图标或莫奈取色后，未提供对应资源的第三方应用会回退为默认样式或简单缩放；部分国内应用图标附带的底部活动横幅与角标也会残留在新图层中。
 
-**ColorOS 图标工坊（CosIcons）** 在设备端完成 APK 原始图标解析、显著主体分割、角标剥离、多风格重绘与安装部署，同时提供 **免 Root 动态图标包** 与 **ColorOS 17 Root 系统目录/模块** 两种工作模式。
+**ColorOS 图标工坊（CosIcons）** 在设备端完成 APK 原始图标解析、显著主体分割、角标剥离、多风格重绘与安装部署，同时提供 **免 Root 动态图标包** 与 **ColorOS 15–17 Root 系统目录/模块** 两种工作模式。
 
 ## 界面与生成效果
 
@@ -37,7 +37,7 @@
 ### 端侧分割与横幅剥离
 - **本地离线推理**：内置 `U²-Netp` 显著性分割模型（约 `4.4 MB`），通过 ONNX Runtime 在设备端离线运行。
 - **角标与底栏剔除**：结合色彩跳变检测与几何轮廓拟合，剔除底部促销横幅、波浪/扇形底栏、45° 斜角标及局部贴纸，对遮挡缺口做对称补全并按像素重心重新光学居中。
-- **底层资源扫描**：直接通过 `AssetManager` 解析目标 APK 的自适应图标与 `<activity-alias>` 资源，绕过系统 `OplusUXIconLoader` 缓存干扰，默认过滤 OPPO / 一加 / 真我系统内置组件。
+- **底层资源扫描**：直接通过 `AssetManager` 解析目标 APK 的自适应图标与 `<activity-alias>` 资源，绕过系统 `OplusUXIconLoader` 缓存干扰；同时支持无损提取系统 `/my_product` 预置官方图层，并为未适配的官方预装应用补全暗色与莫奈图标。
 
 ### AI 辅助重绘与参数微调
 - **本地精修**：支持通过自然语言指令执行几何变换与色阶调整（缩放、贴边、局部裁切、镂空、莫奈色阶反转等）；支持按需下载多语言 `CLIPSeg` INT8 量化模型，实现离线开放词表文本条件分割。
@@ -46,7 +46,7 @@
 
 ### 界面与数据管理
 - 基于 Jetpack Compose 与 `compose-coui-ui` 构建，适配 ColorOS 17 超椭圆曲率、材质模糊、预见式返回手势（Predictive Back）及 LTPO 动态刷新率调节。
-- **双轨原生适配识别**：图标补全列表用两种角标区分 ColorOS 官方适配（ROOT 模式）与应用安装包自带的暗色或莫奈图标。点击角标可查看说明气泡和自定义覆盖状态。
+- **双轨原生适配识别**：普通模式与 ROOT 模式统一展示两种角标，区分 ColorOS 官方适配与应用安装包自带的暗色或莫奈图标。点击角标可查看说明气泡和自定义覆盖状态；长按多选底栏支持一键将所选已修改应用恢复默认。
 - **问题反馈与诊断**：在「设置 → 关于」中查看、复制、分享或导出自动脱敏的本地诊断日志。点击「问题反馈」可一键打开 GitHub Issue 填写页，并预填机型与脱敏异常摘要。
 - 支持普通模式图标包数据与 ROOT 模式图标目录的本地打包备份与恢复。
 
@@ -54,13 +54,13 @@
 
 应用内置两种部署机制，可在「设置 -> 工作模式」中切换：
 
-- **普通模式（免 Root）**：本应用自身声明为标准桌面图标包（兼容系统「图标风格」及 ADW / Nova / Go 协议）。内置二进制 `resources.arsc` 构建器与 APK Signature Scheme v1/v2/v3 签名模块，直接在手机本地将生成的图标编译进自身 APK 并覆盖安装；利用 `uiMode` 资源限定符实现随系统深浅色模式自动切换图标，支持全局圆角遮罩裁剪。
-- **ROOT 模式（ColorOS 17）**：面向已授予 Root 权限（KernelSU / APatch / Magisk）的 ColorOS 17 设备。支持写入 `/data/oplus/uxicons` 扩展目录并仅清理 `app_icons.db` 刷新图标缓存（不触碰 `launcher.db` 桌面布局），支持四尺寸灵动大图标、文件只读权限锁定以及导出独立刷机模块 `.zip`。
+- **普通模式（免 Root）**：本应用自身声明为标准桌面图标包（兼容系统「图标风格」及 ADW / Nova / Go 协议，支持系统日历 `1–31` 号动态日期图标）。内置二进制 `resources.arsc` 构建器与 APK Signature Scheme v1/v2/v3 签名模块，直接在手机本地将生成的图标编译进自身 APK 并覆盖安装；利用 `uiMode` 资源限定符实现随系统深浅色模式自动切换图标，支持全局圆角遮罩裁剪。
+- **ROOT 模式（ColorOS 15–17）**：面向已授予 Root 权限（KernelSU / APatch / Magisk）的 ColorOS 15–17 设备。支持写入 `/data/oplus/uxicons` 扩展目录并仅清理 `app_icons.db` 刷新图标缓存（不触碰 `launcher.db` 桌面布局），兼容 ColorOS 16 `nsd.png` 与 ColorOS 17 `rec_night.png` 暗色规格，支持四尺寸灵动大图标以及导出独立刷机模块 `.zip`。
 
 | 对比项 | 普通模式（免 Root） | ROOT 模式 |
 | :--- | :--- | :--- |
 | 权限要求 | 无需 Root（需允许覆盖安装自身） | KernelSU / APatch / Magisk |
-| 适用系统 | Android 13+（不限 ROM 版本） | ColorOS 17 及同架构 OxygenOS / Realme UI |
+| 适用系统 | Android 13+（不限 ROM 版本） | ColorOS 15–17 及同架构 OxygenOS / Realme UI |
 | 暗色 / ART+ / 莫奈生成 | 支持 | 支持 |
 | 随系统深浅色自动切换 | 支持（亮色 ART+ ↔ 暗色，或浅深莫奈） | 系统原生支持 |
 | 全局圆角遮罩 | 圆角矩形 / 超椭圆 / 圆形 | 跟随系统图标风格设置 |
@@ -68,7 +68,7 @@
 | 导出刷机模块 (`.zip`) | — | 支持（含开机校验脚本） |
 
 > [!NOTE]
-> ROOT 模式的 `/data/oplus/uxicons` 目录结构与大图标尺寸规格针对 ColorOS 17 实现。非 ColorOS 17 系统请使用普通模式。
+> ROOT 模式的 `/data/oplus/uxicons` 目录结构兼容 ColorOS 15–17（其中 `1×2 / 2×1 / 2×2` 大图标在支持灵动大图标的系统版本生效）。其他系统版本请使用普通模式。
 
 ## 使用说明
 

@@ -510,7 +510,7 @@ fun SettingsHomePage(
                         color = COUITheme.colorScheme.labelPrimary,
                     )
                     Text(
-                        text = "需要授予 Root 权限且仅针对 ColorOS 17 设计。支持直接写入系统扩展图标目录或打包导出模块，完整支持 1×1 与 1×2、2×1、2×2 灵动大图标。",
+                        text = "需要授予 Root 权限，支持 ColorOS 15 / 16 / 17。支持直接写入系统扩展图标目录或打包导出模块（ColorOS 16 / 17 完整支持暗色、ART+、莫奈及灵动大图标；ColorOS 15 系统原生支持 ART+ 与莫奈 1×1，暗色图标建议使用普通模式）。",
                         fontSize = 13.5.sp,
                         lineHeight = 20.sp,
                         color = COUITheme.colorScheme.labelSecondary,
@@ -2324,7 +2324,9 @@ private fun PackStatusSubPage(
 ) {
     val status = state.installedPackStatus
     val staged = state.packStagedByMode
-    val appByPkg = remember(state.apps) { state.apps.associateBy { it.packageName } }
+    val appByPkg = remember(state.apps) {
+        state.apps.associateBy { it.packageName }
+    }
     val allManagedSet = remember(status.packages, staged.allPackages) {
         status.packages + staged.allPackages
     }

@@ -252,7 +252,17 @@ object AppDiagnosticLogger {
     ): String {
         val header = buildEnvironmentHeader(context, workMode, hasRoot, packStatus)
         val body = rawLogs.ifBlank { "（当前暂无错误或运行日志记录）" }
-        return "$header\n\n$body\n"
+        val sysCrashSection = if (workMode == WorkMode.ROOT && hasRoot) {
+            val summary = redact(RootDeployer.collectSystemLauncherCrashSummary(context.packageName)).trim()
+            if (summary.isNotEmpty()) {
+                "\n\n=== 系统桌面关联崩溃摘要 (Root 只读过滤) ===\n$summary"
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        return "$header\n\n$body$sysCrashSection\n"
     }
 
     fun buildGitHubFeedbackUrl(

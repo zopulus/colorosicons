@@ -57,6 +57,7 @@ import io.github.suqi8.coui.kmp.icon.extended.Close
 import io.github.suqi8.coui.kmp.icon.extended.Delete
 import io.github.suqi8.coui.kmp.icon.extended.Ok
 import io.github.suqi8.coui.kmp.icon.extended.Refresh
+import io.github.suqi8.coui.kmp.icon.extended.Reset
 import io.github.suqi8.coui.kmp.icon.extended.SelectAll
 import io.github.suqi8.coui.kmp.layout.DialogButtonBar
 import io.github.suqi8.coui.kmp.layout.DialogButtonBarAction
@@ -88,6 +89,7 @@ fun OnDeviceIconPage(
 
     var searching by rememberSaveable { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var showRestoreSelectedConfirm by remember { mutableStateOf(false) }
     val searchState = rememberTopAppBarSearchState(active = searching)
     val mainListState = rememberLazyListState()
     val searchListState = rememberLazyListState()
@@ -127,14 +129,13 @@ fun OnDeviceIconPage(
         },
     )
 
-    val unadaptedCount = remember(state.apps, isNormalMode, state.managedByMode, state.installedPackStatus, mode) {
+    val unadaptedCount = remember(state.apps, isNormalMode, state.hasRoot, state.managedByMode, state.installedPackStatus, mode) {
         state.apps.count { app ->
-            if (MainViewModel.isAppNativelyAdapted(app, mode)) {
-                false
-            } else if (isNormalMode) {
+            if (isNormalMode) {
                 !MainViewModel.isAppAdaptedInPack(app, mode, state.installedPackStatus)
             } else {
-                !MainViewModel.isAppAdaptedInUx(app, mode, state.managedByMode)
+                !MainViewModel.isAppNativelyAdapted(app, mode) &&
+                    !MainViewModel.isAppAdaptedInUx(app, mode, state.managedByMode, state.hasRoot)
             }
         }
     }
@@ -148,6 +149,7 @@ fun OnDeviceIconPage(
     val visibleApps = remember(
         state.apps,
         state.workMode,
+        state.hasRoot,
         state.managedByMode,
         state.stagedByMode,
         state.packStagedByMode,
@@ -166,6 +168,7 @@ fun OnDeviceIconPage(
             targetMode = mode,
             adaptedTab = adaptedTab,
             query = state.localQuery,
+            hasRoot = state.hasRoot,
         )
     }
 
@@ -174,6 +177,32 @@ fun OnDeviceIconPage(
         if (q.isEmpty()) emptyList()
         else state.apps.filter { it.label.contains(q, ignoreCase = true) || it.packageName.contains(q, ignoreCase = true) }
     }
+
+    val restorableSelectedPkgs = remember(
+        selectedSet,
+        isNormalMode,
+        state.installedPackStatus,
+        state.packStagedByMode,
+        state.uxRestorableDark,
+        state.uxRestorableArt,
+        state.uxRestorableMonet,
+        state.managedByMode,
+        mode,
+    ) {
+        if (selectedSet.isEmpty()) {
+            emptySet()
+        } else if (isNormalMode) {
+            val adaptedInPack = state.installedPackStatus.adaptedPackagesFor(mode)
+            val stagedInPack = state.packStagedByMode.forMode(mode)
+            selectedSet.filterTo(LinkedHashSet()) { it in adaptedInPack || it in stagedInPack }
+        } else {
+            val restorableInMode = state.uxRestorableFor(mode) + state.managedByMode.forMode(mode)
+            selectedSet.filterTo(LinkedHashSet()) { it in restorableInMode }
+        }
+    }
+    val canRestoreSelected = restorableSelectedPkgs.isNotEmpty() &&
+        state.busyMessage == null &&
+        state.batchProgress == null
 
     CouiPageScaffold(
         title = if (selecting) "已选择 ${selectedSet.size} 项" else "图标补全",
@@ -326,6 +355,12 @@ fun OnDeviceIconPage(
                                 label = "生成并安装",
                                 enabled = selectedSet.isNotEmpty(),
                             )
+                            FloatingEditToolbarItem(
+                                onClick = { showRestoreSelectedConfirm = true },
+                                icon = COUIIcons.Reset,
+                                label = "恢复默认",
+                                enabled = canRestoreSelected,
+                            )
                         }
                     } else {
                         if (adaptedTab == AdaptedFilterTab.STAGED) {
@@ -353,6 +388,12 @@ fun OnDeviceIconPage(
                                 icon = COUIIcons.Ok,
                                 label = "写入并刷新",
                                 enabled = selectedSet.isNotEmpty(),
+                            )
+                            FloatingEditToolbarItem(
+                                onClick = { showRestoreSelectedConfirm = true },
+                                icon = COUIIcons.Reset,
+                                label = "恢复默认",
+                                enabled = canRestoreSelected,
                             )
                         }
                     }
@@ -518,7 +559,7 @@ fun OnDeviceIconPage(
                                 vm = vm,
                                 selecting = selecting,
                                 checked = selectedSet.contains(app.packageName),
-                                showColorOsBadge = !isNormalMode && app.hasOfficialFor(mode),
+                                showColorOsBadge = app.hasOfficialFor(mode),
                                 showAndroidBadge = MainViewModel.isAppNativelyAdapted(app, mode),
                                 badgesGrayed = isSelfOverridden,
                                 customSummary = if (isStagedTab) {
@@ -618,7 +659,7 @@ fun OnDeviceIconPage(
                                 index = index,
                                 totalCount = searchMatchedApps.size,
                                 vm = vm,
-                                showColorOsBadge = !isNormalMode && app.hasOfficialFor(mode),
+                                showColorOsBadge = app.hasOfficialFor(mode),
                                 showAndroidBadge = MainViewModel.isAppNativelyAdapted(app, mode),
                                 badgesGrayed = isSelfOverridden,
                                 trailingTag = if (isStagedForCurrentMode) {
@@ -657,6 +698,27 @@ fun OnDeviceIconPage(
                         onClick = {
                             showClearConfirm = false
                             if (isNormalMode) vm.clearPackApps(mode) else vm.clearAllStagedApps()
+                        },
+                    ),
+                )
+            }
+
+            OverlayDialog(
+                show = showRestoreSelectedConfirm,
+                title = "恢复默认图标",
+                summary = "确定将所选 ${restorableSelectedPkgs.size} 款应用恢复为默认图标吗？",
+                onDismissRequest = { showRestoreSelectedConfirm = false },
+            ) {
+                DialogButtonBar(
+                    negative = DialogButtonBarAction(
+                        text = "取消",
+                        onClick = { showRestoreSelectedConfirm = false },
+                    ),
+                    positive = DialogButtonBarAction(
+                        text = "恢复默认",
+                        onClick = {
+                            showRestoreSelectedConfirm = false
+                            vm.restoreSelectedAppsForMode(mode)
                         },
                     ),
                 )

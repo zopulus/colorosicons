@@ -7,7 +7,6 @@ import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -648,7 +647,7 @@ object LocalAiRedrawEngine {
         val attachedBmp = currentAttachments.firstOrNull { it.isImage && it.base64Data.isNotEmpty() }?.let { att ->
             runCatching {
                 val bytes = Base64.decode(att.base64Data, Base64.DEFAULT)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                SafeBitmaps.decodeByteArray(bytes, maxEdge = 1536)
             }.getOrNull()
         }
 
@@ -773,12 +772,7 @@ object LocalAiRedrawEngine {
         } finally {
             ownedPlate?.recycle()
             attachedBmp?.let { if (!it.isRecycled) it.recycle() }
-            rawLayers?.fg432?.recycle()
-            rawLayers?.bg432?.recycle()
-            rawLayers?.full432?.recycle()
-            rawLayers?.legacy432?.recycle()
-            rawLayers?.uxFg432?.recycle()
-            rawLayers?.preview240?.recycle()
+            rawLayers?.recycleAll()
         }
     }
 
@@ -972,6 +966,14 @@ object LocalAiRedrawEngine {
                         finalPx342[i] = Color.argb(outA, 0, 0, 0)
                     }
                 }
+                if (finalPx342.count { ((it ushr 24) and 0xFF) >= 24 } < 24) {
+                    for (i in 0 until n) {
+                        val fallbackA = morphedAlpha[i].roundToInt().coerceIn(0, 255)
+                        if (fallbackA > 0) {
+                            finalPx342[i] = Color.argb(fallbackA, 0, 0, 0)
+                        }
+                    }
+                }
             }
 
             IconTargetMode.DARK -> {
@@ -1020,7 +1022,7 @@ object LocalAiRedrawEngine {
                 if (y < minY) minY = y; if (y > maxY) maxY = y
             }
         }
-        if (maxX < minX || maxY < minY) return Bitmap.createScaledBitmap(fg342, 704, 704, true).also { fg342.recycle() }
+        if (maxX < minX || maxY < minY) return Bitmap.createScaledBitmap(fg342, 704, 704, true).also { if (it !== fg342) fg342.recycle() }
 
         val out704 = Bitmap.createBitmap(704, 704, Bitmap.Config.ARGB_8888)
         if (intent.keepFullPlate) {
@@ -1032,7 +1034,7 @@ object LocalAiRedrawEngine {
         val cw = (maxX - minX + 1).coerceAtLeast(1)
         val ch = (maxY - minY + 1).coerceAtLeast(1)
         val cropped = Bitmap.createBitmap(fg342, minX, minY, cw, ch)
-        fg342.recycle()
+        if (cropped !== fg342) fg342.recycle()
 
         val targetSpan = if (targetMode == IconTargetMode.MONET) 468f else 450f
         val sc = targetSpan / max(cw, ch).toFloat()

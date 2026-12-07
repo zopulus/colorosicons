@@ -13,8 +13,8 @@ android {
         applicationId = "io.github.zopulus.cosicons"
         minSdk = 33
         targetSdk = 36
-        versionCode = 15001
-        versionName = "v1.0"
+        versionCode = 16000
+        versionName = "v1.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

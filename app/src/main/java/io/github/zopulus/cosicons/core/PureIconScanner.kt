@@ -10,7 +10,6 @@ import android.content.res.AssetManager
 import android.content.res.Configuration
 import android.content.res.Resources
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.Drawable
@@ -54,16 +53,44 @@ data class RawIconLayers(
     val full432: Bitmap?,
     val legacy432: Bitmap?,
     val uxFg432: Bitmap? = null,
+    val romRecNight240: Bitmap? = null,
+    val romNsd240: Bitmap? = null,
+    val romRecFg240: Bitmap? = null,
+    val romRecBg240: Bitmap? = null,
+    val romMonochrome240: Bitmap? = null,
+    val nativeDark240: Bitmap? = null,
+    val nativeMonochrome240: Bitmap? = null,
     val preview240: Bitmap,
     val isAdaptive: Boolean = fg432 != null || full432 != null,
-)
+) {
+    fun recycleNonPreviewLayers() {
+        fg432?.let { if (!it.isRecycled) it.recycle() }
+        bg432?.let { if (!it.isRecycled) it.recycle() }
+        full432?.let { if (!it.isRecycled) it.recycle() }
+        legacy432?.let { if (!it.isRecycled) it.recycle() }
+        uxFg432?.let { if (!it.isRecycled) it.recycle() }
+        romRecNight240?.let { if (!it.isRecycled) it.recycle() }
+        romNsd240?.let { if (!it.isRecycled) it.recycle() }
+        romRecFg240?.let { if (!it.isRecycled) it.recycle() }
+        romRecBg240?.let { if (!it.isRecycled) it.recycle() }
+        romMonochrome240?.let { if (!it.isRecycled) it.recycle() }
+        nativeDark240?.let { if (!it.isRecycled) it.recycle() }
+        nativeMonochrome240?.let { if (!it.isRecycled) it.recycle() }
+    }
+
+    fun recycleAll() {
+        recycleNonPreviewLayers()
+        if (!preview240.isRecycled) preview240.recycle()
+    }
+}
 
 object PureIconScanner {
 
     private const val CANVAS_SIZE = 432 // 108dp @ xxxhdpi (4x)
     private const val CAPS_CACHE_FILE = "apk_icon_caps_v2.tsv"
     private const val LEGACY_CAPS_CACHE_FILE = "apk_icon_caps_v1.tsv"
-    private const val SNAPSHOT_CACHE_FILE = "apps_snapshot_v4.tsv"
+    private const val SNAPSHOT_CACHE_FILE = "apps_snapshot_v5.tsv"
+    private const val LEGACY_SNAPSHOT_V4_FILE = "apps_snapshot_v4.tsv"
     private const val LEGACY_SNAPSHOT_V3_FILE = "apps_snapshot_v3.tsv"
     private const val LEGACY_SNAPSHOT_V2_FILE = "apps_snapshot_v2.tsv"
     private const val LEGACY_SNAPSHOT_CACHE_FILE = "apps_snapshot_v1.tsv"
@@ -179,14 +206,20 @@ object PureIconScanner {
         }.getOrDefault("")
     }
 
-    val isColorOs17: Boolean by lazy {
+    val colorOsMajorVersion: Int by lazy {
         val rawVer = sequenceOf(
-            readSystemProp("ro.build.version.oplusrom.display"),
             readSystemProp("ro.build.version.oplusrom"),
             readSystemProp("ro.build.version.opporom"),
+            readSystemProp("ro.build.version.oplusrom.display"),
         ).firstOrNull { it.isNotBlank() }.orEmpty()
-        MAJOR_VERSION_REGEX.find(rawVer)?.groupValues?.getOrNull(1)?.toIntOrNull() == 17
+        MAJOR_VERSION_REGEX.find(rawVer)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
     }
+
+    val isColorOs17: Boolean
+        get() = colorOsMajorVersion == 17
+
+    val isSupportedRootColorOs: Boolean
+        get() = colorOsMajorVersion >= 15
 
     private class PureResourcesHandle(
         val res: Resources,
@@ -319,7 +352,8 @@ object PureIconScanner {
             File(context.filesDir, LEGACY_SNAPSHOT_CACHE_FILE).delete()
             File(context.filesDir, LEGACY_SNAPSHOT_V2_FILE).delete()
             File(context.filesDir, LEGACY_SNAPSHOT_V3_FILE).delete()
-            val sb = StringBuilder(entries.size * 72)
+            File(context.filesDir, LEGACY_SNAPSHOT_V4_FILE).delete()
+            val sb = StringBuilder(entries.size * 76)
             for (e in entries) {
                 sb.append(e.packageName).append('\t')
                     .append(e.label.replace('\t', ' ').replace('\n', ' ')).append('\t')
@@ -537,15 +571,17 @@ object PureIconScanner {
         ensureCapsLoadedFromDisk(context)
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val resolved: List<ResolveInfo> = pm.queryIntentActivities(intent, 0)
+        val resolved: List<ResolveInfo> = runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
 
         val byPkg = LinkedHashMap<String, ResolveInfo>(resolved.size)
         for (ri in resolved) {
             val ai = ri.activityInfo ?: continue
             val pkg = ai.packageName ?: continue
-            if (pkg == context.packageName || pkg == "io.github.zopulus.colorosmonet") continue
+            if (pkg == context.packageName ||
+                pkg == "io.github.zopulus.colorosmonet" ||
+                pkg == "com.android.launcher"
+            ) continue
             if (!hasValidLauncherIcon(ai)) continue
-            if (isOppoOfficialApp(pkg, ai.applicationInfo)) continue
             if (!byPkg.containsKey(pkg)) {
                 byPkg[pkg] = ri
             }
@@ -555,9 +591,9 @@ object PureIconScanner {
         var cacheMutated = capsMemCache.size != byPkg.size
         val entries = ArrayList<AppIconEntry>(byPkg.size)
         for ((pkg, ri) in byPkg) {
-            val (entry, mutated) = buildAppIconEntry(pm, pkg, ri, uxState, localeTag)
-            if (mutated) cacheMutated = true
-            entries.add(entry)
+            val built = runCatching { buildAppIconEntry(pm, pkg, ri, uxState, localeTag) }.getOrNull() ?: continue
+            if (built.second) cacheMutated = true
+            entries.add(built.first)
         }
         val sorted = entries.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
         if (cacheMutated) {
@@ -578,8 +614,8 @@ object PureIconScanner {
         val intent = Intent(Intent.ACTION_MAIN)
             .addCategory(Intent.CATEGORY_LAUNCHER)
             .setPackage(packageName)
-        val ri = pm.queryIntentActivities(intent, 0).firstOrNull() ?: return null
-        val ai = ri.activityInfo
+        val ri = runCatching { pm.queryIntentActivities(intent, 0).firstOrNull() }.getOrNull() ?: return null
+        val ai = ri.activityInfo ?: return null
         val appInfo = ai.applicationInfo
         val iconRes = if (ai.iconResource != 0) ai.iconResource else (appInfo?.icon ?: 0)
 
@@ -588,6 +624,13 @@ object PureIconScanner {
         } else {
             null
         }
+        var romRecNight240: Bitmap? = null
+        var romNsd240: Bitmap? = null
+        var romRecFg240: Bitmap? = null
+        var romRecBg240: Bitmap? = null
+        var romMonochrome240: Bitmap? = null
+        var nativeDark240: Bitmap? = null
+        var nativeMonochrome240: Bitmap? = null
         return try {
             val raw: Drawable = pureHandle?.let { h ->
                 runCatching { h.res.getDrawableForDensity(iconRes, DisplayMetrics.DENSITY_XXXHIGH, null) }.getOrNull()
@@ -600,6 +643,65 @@ object PureIconScanner {
                 runCatching { ai.loadIcon(pm) }.getOrNull()
             } ?: return null
 
+            val inRootMode = context.getSharedPreferences("monet_prefs", Context.MODE_PRIVATE)
+                .getString("work_mode", WorkMode.NORMAL.name) == WorkMode.ROOT.name
+            val isOfficialApp = isOppoOfficialApp(packageName, appInfo)
+            val useOfficialNativePassthrough = keepLayers && (!inRootMode || isOfficialApp)
+
+            if (useOfficialNativePassthrough) {
+                ensureCapsLoadedFromDisk(context)
+                val romDir = RootDeployer.findRomPresetUxDir(packageName)
+                if (romDir != null && romDir.isDirectory) {
+                    val prefixes = getCustomIconActivityPrefixes(context, packageName)
+                    romRecNight240 = findRomPresetPng(romDir, "rec_night.png", prefixes)?.let(::decodeScaled240)
+                    if (romRecNight240 == null) {
+                        romNsd240 = findRomPresetPng(romDir, "nsd.png", prefixes)?.let(::decodeScaled240)
+                    }
+                    romRecFg240 = findRomPresetPng(romDir, "recfg.png", prefixes)?.let(::decodeScaled240)
+                    romRecBg240 = findRomPresetPng(romDir, "recbg.png", prefixes)?.let(::decodeScaled240)
+                    findRomPresetPng(romDir, "monochrome.png", prefixes)?.let(::decodeScaled240)?.let { rawMono ->
+                        romMonochrome240 = normalizeAlphaToPureBlack240(rawMono)
+                        if (romMonochrome240 !== rawMono) rawMono.recycle()
+                    }
+                }
+                if (romMonochrome240 == null && raw is AdaptiveIconDrawable) {
+                    val cachedCaps = capsMemCache[packageName]
+                    if (cachedCaps == null || cachedCaps.hasNativeMonochrome) {
+                        val monoD = runCatching { raw.monochrome }.getOrNull()
+                        if (monoD != null && (cachedCaps?.hasNativeMonochrome == true || isGenuineTransparentMonochrome(monoD))) {
+                            val rendered = renderDrawable(monoD, 240)
+                            nativeMonochrome240 = normalizeAlphaToPureBlack240(rendered)
+                            if (nativeMonochrome240 !== rendered) rendered.recycle()
+                        }
+                    }
+                }
+                if (romRecNight240 == null && romNsd240 == null && iconRes != 0 && appInfo != null) {
+                    val cachedCaps = capsMemCache[packageName]
+                    val hasNativeDark = cachedCaps?.hasBuiltInDark ?: inspectUncachedApkCapabilities(pm, ai).second
+                    if (hasNativeDark) {
+                        nativeDark240 = extractNativeNightIcon240(appInfo, iconRes)
+                    }
+                }
+                if (!inRootMode && CompanionIconPackBuilder.isDynamicCalendarPackage(packageName)) {
+                    val today = java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_MONTH).coerceIn(1, 31)
+                    if (romRecNight240 == null && romNsd240 == null && nativeDark240 == null) {
+                        nativeDark240 = CompanionIconPackBuilder.renderDynamicCalendarColor240(today, nightMode = true)
+                    }
+                    if (romRecFg240 == null) {
+                        romRecFg240 = CompanionIconPackBuilder.renderDynamicCalendarColor240(today, nightMode = false)
+                    }
+                    if (romMonochrome240 == null && nativeMonochrome240 == null) {
+                        val calAlpha240 = CompanionIconPackBuilder.renderDynamicCalendarMonetAlpha240(today)
+                        val vp190 = Bitmap.createScaledBitmap(calAlpha240, 190, 190, true)
+                        if (vp190 !== calAlpha240) calAlpha240.recycle()
+                        nativeMonochrome240 = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888).also { out ->
+                            Canvas(out).drawBitmap(vp190, 25f, 25f, null)
+                        }
+                        vp190.recycle()
+                    }
+                }
+            }
+
             if (raw is AdaptiveIconDrawable) {
                 val fgDrawable = raw.foreground
                 val bgDrawable = raw.background
@@ -607,33 +709,25 @@ object PureIconScanner {
                 val flags = appInfo?.flags ?: 0
                 val isSys = (flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
                     (flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
-                val inRootMode = context.getSharedPreferences("monet_prefs", Context.MODE_PRIVATE)
-                    .getString("work_mode", WorkMode.NORMAL.name) == WorkMode.ROOT.name
                 val fgBmp = if (keepLayers || (isSys && inRootMode)) fgDrawable?.let { renderDrawable(it, CANVAS_SIZE) } else null
                 val bgBmp = if (keepLayers) bgDrawable?.let { renderDrawable(it, CANVAS_SIZE) } else null
                 val fullBmp = Bitmap.createBitmap(CANVAS_SIZE, CANVAS_SIZE, Bitmap.Config.ARGB_8888)
                 val c = Canvas(fullBmp)
-                bgDrawable?.let {
-                    it.setBounds(0, 0, CANVAS_SIZE, CANVAS_SIZE)
-                    it.draw(c)
-                }
-                fgDrawable?.let {
-                    it.setBounds(0, 0, CANVAS_SIZE, CANVAS_SIZE)
-                    it.draw(c)
-                }
+                SafeBitmaps.drawDrawable(c, bgDrawable, 0, 0, CANVAS_SIZE, CANVAS_SIZE)
+                SafeBitmaps.drawDrawable(c, fgDrawable, 0, 0, CANVAS_SIZE, CANVAS_SIZE)
                 // ColorOS visible viewport ~[45:387] out of 432
                 val cropped = Bitmap.createBitmap(fullBmp, 45, 45, 342, 342)
                 var preview = Bitmap.createScaledBitmap(cropped, 240, 240, true)
-                if (cropped !== preview) cropped.recycle()
+                if (cropped !== preview && cropped !== fullBmp) cropped.recycle()
 
                 var uxFg432: Bitmap? = null
                 if (inRootMode && isSys && fgBmp != null) {
-                    loadSystemUxRecPair(context, packageName)?.let { (recFg240, recBg240) ->
+                    loadSystemUxRecPair(context, packageName, allowSuFallback = keepLayers)?.let { (recFg240, recBg240) ->
                         val apkAsp = bitmapOpaqueAspect(fgBmp)
                         val uxAsp = bitmapOpaqueAspect(recFg240)
                         if (apkAsp > 0f && uxAsp > 0f && abs(apkAsp - uxAsp) > 0.16f) {
                             if (keepLayers) uxFg432 = Bitmap.createScaledBitmap(recFg240, CANVAS_SIZE, CANVAS_SIZE, true)
-                            if (recBg240 != null) {
+                            if (recBg240 != null && recBg240.width >= 16 && recBg240.height >= 16) {
                                 val comp240 = Bitmap.createBitmap(recBg240.width, recBg240.height, Bitmap.Config.ARGB_8888)
                                 val cc = Canvas(comp240)
                                 cc.drawBitmap(recBg240, 0f, 0f, null)
@@ -641,10 +735,12 @@ object PureIconScanner {
                                 else Bitmap.createScaledBitmap(recFg240, comp240.width, comp240.height, true)
                                 cc.drawBitmap(sFg, 0f, 0f, null)
                                 if (sFg !== recFg240) sFg.recycle()
-                                val x0 = (comp240.width * 25) / 240
-                                val wCrop = (comp240.width * 190) / 240
-                                val vpCrop = Bitmap.createBitmap(comp240, x0, x0, wCrop, wCrop)
-                                comp240.recycle()
+                                val x0 = ((comp240.width * 25) / 240).coerceIn(0, comp240.width - 1)
+                                val y0 = ((comp240.height * 25) / 240).coerceIn(0, comp240.height - 1)
+                                val wCrop = ((comp240.width * 190) / 240).coerceIn(1, comp240.width - x0)
+                                val hCrop = ((comp240.height * 190) / 240).coerceIn(1, comp240.height - y0)
+                                val vpCrop = Bitmap.createBitmap(comp240, x0, y0, wCrop, hCrop)
+                                if (comp240 !== vpCrop) comp240.recycle()
                                 preview.recycle()
                                 preview = Bitmap.createScaledBitmap(vpCrop, 240, 240, true)
                                 if (vpCrop !== preview) vpCrop.recycle()
@@ -665,25 +761,110 @@ object PureIconScanner {
                     full432 = if (keepLayers) fullBmp else null,
                     legacy432 = null,
                     uxFg432 = uxFg432,
+                    romRecNight240 = romRecNight240,
+                    romNsd240 = romNsd240,
+                    romRecFg240 = romRecFg240,
+                    romRecBg240 = romRecBg240,
+                    romMonochrome240 = romMonochrome240,
+                    nativeDark240 = nativeDark240,
+                    nativeMonochrome240 = nativeMonochrome240,
                     preview240 = preview,
                     isAdaptive = true,
                 )
             } else {
                 val legBmp = renderDrawable(raw, CANVAS_SIZE)
                 val preview = Bitmap.createScaledBitmap(legBmp, 240, 240, true)
-                if (!keepLayers) legBmp.recycle()
+                if (!keepLayers && legBmp !== preview) legBmp.recycle()
                 RawIconLayers(
                     fg432 = null,
                     bg432 = null,
                     full432 = null,
                     legacy432 = if (keepLayers) legBmp else null,
+                    romRecNight240 = romRecNight240,
+                    romNsd240 = romNsd240,
+                    romRecFg240 = romRecFg240,
+                    romRecBg240 = romRecBg240,
+                    romMonochrome240 = romMonochrome240,
+                    nativeDark240 = nativeDark240,
+                    nativeMonochrome240 = nativeMonochrome240,
                     preview240 = preview,
                     isAdaptive = false,
                 )
             }
+        } catch (_: OutOfMemoryError) {
+            System.gc()
+            listOfNotNull(romRecNight240, romNsd240, romRecFg240, romRecBg240, romMonochrome240, nativeDark240, nativeMonochrome240)
+                .forEach { if (!it.isRecycled) it.recycle() }
+            null
+        } catch (_: Throwable) {
+            listOfNotNull(romRecNight240, romNsd240, romRecFg240, romRecBg240, romMonochrome240, nativeDark240, nativeMonochrome240)
+                .forEach { if (!it.isRecycled) it.recycle() }
+            null
         } finally {
             pureHandle?.close()
         }
+    }
+
+    private fun findRomPresetPng(romDir: File, baseName: String, prefixes: List<String>): File? {
+        for (p in prefixes) {
+            File(romDir, "$p$baseName").takeIf { it.isFile }?.let { return it }
+        }
+        File(romDir, baseName).takeIf { it.isFile }?.let { return it }
+        return romDir.listFiles()?.firstOrNull { f ->
+            f.isFile &&
+                f.name.endsWith("_$baseName") &&
+                !f.name.contains("_1x2") &&
+                !f.name.contains("_2x1") &&
+                !f.name.contains("_2x2")
+        }
+    }
+
+    private fun decodeScaled240(file: File): Bitmap? {
+        val raw = SafeBitmaps.decodeFile(file, maxEdge = 1024) ?: return null
+        if (raw.width == 240 && raw.height == 240) return raw
+        val scaled = Bitmap.createScaledBitmap(raw, 240, 240, true)
+        if (scaled !== raw) raw.recycle()
+        return SafeBitmaps.ensureSoftwareArgb(scaled, recycleInputIfConverted = true)
+    }
+
+    private fun normalizeAlphaToPureBlack240(src: Bitmap): Bitmap {
+        val sw = SafeBitmaps.ensureSoftwareArgb(src, recycleInputIfConverted = false)
+        val scaled = if (sw.width == 240 && sw.height == 240) sw else Bitmap.createScaledBitmap(sw, 240, 240, true)
+        val px = IntArray(240 * 240)
+        scaled.getPixels(px, 0, 240, 0, 0, 240, 240)
+        if (scaled !== sw && scaled !== src) scaled.recycle()
+        if (sw !== src) sw.recycle()
+        for (i in px.indices) {
+            px[i] = px[i] and -0x1000000
+        }
+        return Bitmap.createBitmap(px, 240, 240, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun extractNativeNightIcon240(appInfo: ApplicationInfo, iconRes: Int): Bitmap? {
+        return runCatching {
+            openPureResources(appInfo, nightMode = true)?.use { nightHandle ->
+                val nightDrawable = runCatching {
+                    nightHandle.res.getDrawableForDensity(iconRes, DisplayMetrics.DENSITY_XXXHIGH, null)
+                }.getOrNull() ?: return@use null
+                if (nightDrawable is AdaptiveIconDrawable) {
+                    val fullBmp = Bitmap.createBitmap(CANVAS_SIZE, CANVAS_SIZE, Bitmap.Config.ARGB_8888)
+                    val c = Canvas(fullBmp)
+                    SafeBitmaps.drawDrawable(c, nightDrawable.background, 0, 0, CANVAS_SIZE, CANVAS_SIZE)
+                    SafeBitmaps.drawDrawable(c, nightDrawable.foreground, 0, 0, CANVAS_SIZE, CANVAS_SIZE)
+                    val cropped = Bitmap.createBitmap(fullBmp, 45, 45, 342, 342)
+                    if (cropped !== fullBmp) fullBmp.recycle()
+                    val out240 = Bitmap.createScaledBitmap(cropped, 240, 240, true)
+                    if (cropped !== out240) cropped.recycle()
+                    out240
+                } else {
+                    val out240 = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888)
+                    val c = Canvas(out240)
+                    UnifiedIconComposer.drawOfficialDarkPlate(c, 240, 240)
+                    SafeBitmaps.drawDrawable(c, nightDrawable, 0, 0, 240, 240)
+                    out240
+                }
+            }
+        }.getOrNull()
     }
 
     private fun isGenuineTransparentMonochrome(d: Drawable): Boolean {
@@ -709,13 +890,8 @@ object PureIconScanner {
         }
     }
 
-    private fun renderDrawable(d: Drawable, size: Int): Bitmap {
-        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bmp)
-        d.setBounds(0, 0, size, size)
-        d.draw(canvas)
-        return bmp
-    }
+    private fun renderDrawable(d: Drawable, size: Int): Bitmap =
+        SafeBitmaps.renderDrawable(d, size)
 
     private fun bitmapOpaqueAspect(bmp: Bitmap): Float {
         val w = bmp.width; val h = bmp.height
@@ -736,8 +912,22 @@ object PureIconScanner {
         return (maxX - minX + 1).toFloat() / max(1, maxY - minY + 1).toFloat()
     }
 
-    private fun loadSystemUxRecPair(context: Context, pkg: String): Pair<Bitmap, Bitmap?>? {
+    private fun loadSystemUxRecPair(
+        context: Context,
+        pkg: String,
+        allowSuFallback: Boolean,
+    ): Pair<Bitmap, Bitmap?>? {
         return try {
+            val prefixes = getCustomIconActivityPrefixes(context, pkg)
+            val romDir = RootDeployer.findRomPresetUxDir(pkg)
+            if (romDir != null && romDir.isDirectory) {
+                val fg = findRomPresetPng(romDir, "recfg.png", prefixes)?.let { SafeBitmaps.decodeFile(it, maxEdge = 1024) }
+                if (fg != null) {
+                    val bg = findRomPresetPng(romDir, "recbg.png", prefixes)?.let { SafeBitmaps.decodeFile(it, maxEdge = 1024) }
+                    return fg to bg
+                }
+            }
+            if (!allowSuFallback) return null
             val uxRoot = RootDeployer.detectUxRoot()
             val cacheDir = File(context.cacheDir, "_ux_probe").apply { mkdirs() }
             val tmpFg = File(cacheDir, "${pkg}_recfg.png")
@@ -757,8 +947,8 @@ object PureIconScanner {
                 fi
             """.trimIndent()
             RootDeployer.execSu(sh)
-            val fg = if (tmpFg.isFile) BitmapFactory.decodeFile(tmpFg.absolutePath) else null
-            val bg = if (tmpBg.isFile) BitmapFactory.decodeFile(tmpBg.absolutePath) else null
+            val fg = if (tmpFg.isFile) SafeBitmaps.decodeFile(tmpFg, maxEdge = 1024) else null
+            val bg = if (tmpBg.isFile) SafeBitmaps.decodeFile(tmpBg, maxEdge = 1024) else null
             tmpFg.delete(); tmpBg.delete()
             if (fg != null) fg to bg else null
         } catch (_: Throwable) {

@@ -540,11 +540,11 @@ fun CouiStudioRoot(
                     )
                 }
 
-                // Non-ColorOS 17 Warning Dialog (Triggered ONLY when switching to ROOT mode on non-ColorOS 17)
+                // Non-ColorOS 15/16/17 Warning Dialog (Triggered ONLY when switching to ROOT mode on unsupported ROMs)
                 OverlayDialog(
                     show = state.showRootColorOs17Warning,
-                    title = "ROOT 模式仅支持 ColorOS 17",
-                    summary = "检测到当前系统并非 ColorOS 17。ROOT 模式的系统目录直写与灵动大图标规格仅针对 ColorOS 17 设计，强行开启可能导致图标显示异常，建议在当前系统使用普通模式（伴生图标包）。",
+                    title = "ROOT 模式支持 ColorOS 15 – 17",
+                    summary = "未检测到 ColorOS 15 / 16 / 17 系统环境。ROOT 模式的系统目录直写针对 ColorOS 15 – 17 设计（其中 ColorOS 15 系统原生仅支持 ART+ 与莫奈 1×1），强行开启可能导致图标显示异常，建议在当前系统使用普通模式（伴生图标包）。",
                     onDismissRequest = { vm.dismissRootColorOs17Warning() },
                 ) {
                     DialogButtonBar(

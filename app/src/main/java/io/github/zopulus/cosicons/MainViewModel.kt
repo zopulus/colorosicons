@@ -6,7 +6,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -45,11 +44,11 @@ import io.github.zopulus.cosicons.core.PreparedIconLayers
 import io.github.zopulus.cosicons.core.PureIconScanner
 import io.github.zopulus.cosicons.core.RawIconLayers
 import io.github.zopulus.cosicons.core.RootDeployer
+import io.github.zopulus.cosicons.core.SafeBitmaps
 import io.github.zopulus.cosicons.core.StagedByMode
 import io.github.zopulus.cosicons.core.StudioStyleConfig
 import io.github.zopulus.cosicons.core.UnifiedIconComposer
 import io.github.zopulus.cosicons.core.UpdateCheckResult
-import io.github.zopulus.cosicons.core.UxExistingState
 import io.github.zopulus.cosicons.core.WorkMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -293,6 +292,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val iconCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
     }
+    private val emptyFallbackIcon96 by lazy { Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888) }
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeSystemToast: Toast? = null
     private var batchJob: Job? = null
@@ -657,13 +657,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     IconTargetMode.ART_PLUS -> base.copy(artSafeRatio = tick.safeRatio)
                     IconTargetMode.MONET -> base.copy(monetSafeRatio = tick.safeRatio)
                 }
-                val recomposed = withContext(Dispatchers.Default) {
-                    composer.recomposeSingleMode(
-                        prepared = prepared,
-                        baseBundle = baseBundle,
-                        mode = snapSession.targetMode,
-                        config = cfg,
-                    )
+                val recomposed = try {
+                    withContext(Dispatchers.Default) {
+                        composer.recomposeSingleMode(
+                            prepared = prepared,
+                            baseBundle = baseBundle,
+                            mode = snapSession.targetMode,
+                            config = cfg,
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    AppDiagnosticLogger.warn("StudioPreview", "重算安全区比例失败 pkg=${tick.sessionAppPkg}", t)
+                    return@collectLatest
                 }
                 _state.update { st ->
                     val s = st.studioSession ?: return@update st
@@ -696,16 +703,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     IconTargetMode.ART_PLUS -> baseCfg.copy(artSafeRatio = tick.safeRatio)
                     IconTargetMode.MONET -> baseCfg.copy(monetSafeRatio = tick.safeRatio)
                 }
-                val recomposed = withContext(Dispatchers.Default) {
-                    composer.composeFromCloudRedraw(
-                        aiBitmap = draft.rawBitmap,
-                        alreadyTransparentForeground = draft.transparentForeground,
-                        targetMode = slot.mode,
-                        baseBundle = null,
-                        config = cfg,
-                        artBgBitmap = draft.artBgBitmap,
-                        multiRatioSlots = draft.multiRatioSlots,
-                    )
+                val recomposed = try {
+                    withContext(Dispatchers.Default) {
+                        composer.composeFromCloudRedraw(
+                            aiBitmap = draft.rawBitmap,
+                            alreadyTransparentForeground = draft.transparentForeground,
+                            targetMode = slot.mode,
+                            baseBundle = null,
+                            config = cfg,
+                            artBgBitmap = draft.artBgBitmap,
+                            multiRatioSlots = draft.multiRatioSlots,
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    AppDiagnosticLogger.warn("AiPreview", "重算 AI 重绘比例失败 pkg=${tick.sessionAppPkg}", t)
+                    return@collectLatest
                 }
                 var savedSnapshot: CloudChatSession? = null
                 _state.update { st ->
@@ -797,7 +811,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val key = mode.name + ":" + packageName
         iconCache.get(key)?.takeIf { !it.isRecycled }?.let { return@withContext it }
         val bmp = PureIconScanner.extractPreview240(getApplication(), packageName)
-            ?: return@withContext Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+            ?: return@withContext emptyFallbackIcon96
         if (_state.value.workMode == mode) iconCache.put(key, bmp)
         bmp
     }
@@ -906,7 +920,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun requestSwitchWorkMode(target: WorkMode, confirmNonCos17: Boolean = false) {
         if (target == WorkMode.ROOT) {
-            if (!PureIconScanner.isColorOs17 && !confirmNonCos17) {
+            if (!PureIconScanner.isSupportedRootColorOs && !confirmNonCos17) {
                 _state.update { it.copy(showRootColorOs17Warning = true) }
                 return
             }
@@ -1045,26 +1059,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val appCtx = getApplication<Application>()
         val isRootMode = _state.value.workMode == WorkMode.ROOT
         val rootOk = if (isRootMode) RootDeployer.checkRootAccess() else false
-        val managed = RootDeployer.getManagedByMode(appCtx)
+        var managed = RootDeployer.getManagedByMode(appCtx)
         if (isRootMode && rootOk) {
             RootDeployer.ensureSelfUxIcons(appCtx)
             RootDeployer.syncManagedActivityAliasPrefixes(appCtx, managed)
         }
         val uxState = if (isRootMode && rootOk) {
-            RootDeployer.scanUxIconStates(appCtx, managed)
+            RootDeployer.scanUxIconStates(appCtx, managed).also {
+                managed = RootDeployer.getManagedByMode(appCtx)
+            }
         } else {
-            UxExistingState()
+            RootDeployer.scanOfficialModesWithoutRoot(appCtx)
         }
         val staged = RootDeployer.scanModuleStage(appCtx)
         val packStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
         val packStatus = CompanionIconPackBuilder.queryInstalledPackStatus(appCtx)
         val packPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, packStatus)
         val backups = RootDeployer.listFolderBackups(appCtx)
-        val apps = PureIconScanner.scanLauncherApps(appCtx, uxState)
+        val allScannedApps = PureIconScanner.scanLauncherApps(appCtx, uxState)
 
-        val validPkgs = apps.mapTo(HashSet()) { it.packageName }
         _state.update { s ->
             if ((s.workMode == WorkMode.ROOT) != isRootMode) return@update s
+            val validPkgs = allScannedApps.mapTo(HashSet()) { it.packageName }
             val activeStagedPool = if (s.workMode == WorkMode.NORMAL) {
                 packStaged.forMode(s.localMode)
             } else {
@@ -1073,7 +1089,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             s.copy(
                 isLoading = false,
                 hasRoot = rootOk,
-                apps = apps,
+                apps = allScannedApps,
                 managedByMode = managed,
                 stagedByMode = staged,
                 packStagedByMode = packStaged,
@@ -1123,43 +1139,55 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(studioSession = placeholderSession) }
 
         previewLoadJob = viewModelScope.launch {
-            val loaded = withContext(Dispatchers.Default) {
-                val stagedMeta = if (snap.workMode == WorkMode.NORMAL) {
-                    CompanionIconPackBuilder.loadPackStageMeta(getApplication(), app.packageName)
-                } else {
-                    RootDeployer.loadStagedMeta(getApplication(), app.packageName)
-                }
-                val initialRatio = stagedMeta.ratioFor(mode) ?: snap.safeRatioFor(mode)
-                val initialTintWhite = if (mode == IconTargetMode.DARK) {
-                    stagedMeta.darkTintWhite ?: snap.styleConfig.tintPureWhiteForegroundWithBrand
-                } else {
-                    snap.styleConfig.tintPureWhiteForegroundWithBrand
-                }
-                val cfg = when (mode) {
-                    IconTargetMode.DARK -> snap.styleConfig.copy(
-                        darkSafeRatio = initialRatio,
-                        tintPureWhiteForegroundWithBrand = initialTintWhite,
+            val loaded = try {
+                withContext(Dispatchers.Default) {
+                    val stagedMeta = if (snap.workMode == WorkMode.NORMAL) {
+                        CompanionIconPackBuilder.loadPackStageMeta(getApplication(), app.packageName)
+                    } else {
+                        RootDeployer.loadStagedMeta(getApplication(), app.packageName)
+                    }
+                    val initialRatio = stagedMeta.ratioFor(mode) ?: snap.safeRatioFor(mode)
+                    val initialTintWhite = if (mode == IconTargetMode.DARK) {
+                        stagedMeta.darkTintWhite ?: snap.styleConfig.tintPureWhiteForegroundWithBrand
+                    } else {
+                        snap.styleConfig.tintPureWhiteForegroundWithBrand
+                    }
+                    val cfg = when (mode) {
+                        IconTargetMode.DARK -> snap.styleConfig.copy(
+                            darkSafeRatio = initialRatio,
+                            tintPureWhiteForegroundWithBrand = initialTintWhite,
+                        )
+                        IconTargetMode.ART_PLUS -> snap.styleConfig.copy(artSafeRatio = initialRatio)
+                        IconTargetMode.MONET -> snap.styleConfig.copy(monetSafeRatio = initialRatio)
+                    }
+                    val raw = PureIconScanner.extractRawLayers(getApplication(), app.packageName) ?: return@withContext null
+                    val prepared = composer.prepareLayers(raw)
+                    val bundle = composer.recomposeSingleMode(
+                        prepared = prepared,
+                        baseBundle = UnifiedIconComposer.emptyStubBundle,
+                        mode = mode,
+                        config = cfg,
                     )
-                    IconTargetMode.ART_PLUS -> snap.styleConfig.copy(artSafeRatio = initialRatio)
-                    IconTargetMode.MONET -> snap.styleConfig.copy(monetSafeRatio = initialRatio)
+                    StudioSession(
+                        app = app,
+                        targetMode = mode,
+                        rawLayers = raw,
+                        preparedLayers = prepared,
+                        aiBaseBundle = bundle,
+                        previewBundle = bundle,
+                        modeSafeRatio = initialRatio,
+                        renderedAtRatio = initialRatio,
+                        brandTintWhite = initialTintWhite,
+                        isBottomBleed = prepared.bottomBleed,
+                        isFullBleed = prepared.isFullBleedIllustration,
+                        isGenerating = false,
+                    )
                 }
-                val raw = PureIconScanner.extractRawLayers(getApplication(), app.packageName) ?: return@withContext null
-                val prepared = composer.prepareLayers(raw)
-                val bundle = composer.composePrepared(prepared, cfg)
-                StudioSession(
-                    app = app,
-                    targetMode = mode,
-                    rawLayers = raw,
-                    preparedLayers = prepared,
-                    aiBaseBundle = bundle,
-                    previewBundle = bundle,
-                    modeSafeRatio = initialRatio,
-                    renderedAtRatio = initialRatio,
-                    brandTintWhite = initialTintWhite,
-                    isBottomBleed = prepared.bottomBleed,
-                    isFullBleed = prepared.isFullBleedIllustration,
-                    isGenerating = false,
-                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                AppDiagnosticLogger.warn("StudioPreview", "加载应用图标预览异常 pkg=${app.packageName}", t)
+                null
             }
             if (loaded != null) {
                 if (_state.value.studioSession === placeholderSession) {
@@ -1287,14 +1315,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val darkBg = snapState.styleConfig.darkBgColor
             customPreviewJob?.cancel()
             customPreviewJob = viewModelScope.launch {
-                val nextBundle = withContext(Dispatchers.Default) {
-                    composer.applyDirectCustomTiles(
-                        baseBundle = aiBase,
-                        mode = mode,
-                        customTiles = customTiles,
-                        customScale = committedScale,
-                        darkBgColor = darkBg,
-                    )
+                val nextBundle = try {
+                    withContext(Dispatchers.Default) {
+                        composer.applyDirectCustomTiles(
+                            baseBundle = aiBase,
+                            mode = mode,
+                            customTiles = customTiles,
+                            customScale = committedScale,
+                            darkBgColor = darkBg,
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    AppDiagnosticLogger.warn("StudioCustom", "缩放自定义图片失败", t)
+                    return@launch
                 }
                 _state.update { st ->
                     val cur = st.studioSession ?: return@update st
@@ -1347,23 +1382,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun decodeCustomImageFromUri(uri: Uri, maxEdge: Int = 1536): Bitmap? {
         val cr = getApplication<Application>().contentResolver
-        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, boundsOpts) }
-        if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
-        var sample = 1
-        val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
-        while (maxDim / sample > maxEdge) {
-            sample *= 2
-        }
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val raw = cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) } ?: return null
-        if (raw.config == Bitmap.Config.ARGB_8888) return raw
-        val copy = raw.copy(Bitmap.Config.ARGB_8888, false)
-        raw.recycle()
-        return copy
+        return SafeBitmaps.decodeStream({ cr.openInputStream(uri) }, maxEdge = maxEdge)
     }
 
     fun openStudioCropFromUri(slot: CustomTileSlot, uri: Uri) {
@@ -1402,20 +1421,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val mode = current.targetMode
         val wasEmpty = current.customTiles.isEmpty()
         val nextScale = if (wasEmpty) 1.00f else current.customScale.coerceIn(0.50f, 1.20f)
-        val nextTiles = current.customTiles + (slot to croppedBitmap)
+        val safeCropped = SafeBitmaps.ensureSoftwareArgb(croppedBitmap, recycleInputIfConverted = false)
+        val nextTiles = current.customTiles + (slot to safeCropped)
         val darkBg = snapState.styleConfig.darkBgColor
         _studioLiveRatio.value = nextScale
 
         customPreviewJob?.cancel()
         customPreviewJob = viewModelScope.launch {
-            val nextBundle = withContext(Dispatchers.Default) {
-                composer.applyDirectCustomTiles(
-                    baseBundle = aiBase,
-                    mode = mode,
-                    customTiles = nextTiles,
-                    customScale = nextScale,
-                    darkBgColor = darkBg,
-                )
+            val nextBundle = try {
+                withContext(Dispatchers.Default) {
+                    composer.applyDirectCustomTiles(
+                        baseBundle = aiBase,
+                        mode = mode,
+                        customTiles = nextTiles,
+                        customScale = nextScale,
+                        darkBgColor = darkBg,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                AppDiagnosticLogger.warn("StudioCustom", "应用裁剪图片失败 slot=${slot.name}", t)
+                postSnack("处理所选图片失败")
+                return@launch
             }
             _state.update { st ->
                 val cur = st.studioSession
@@ -1423,7 +1451,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     st.copy(
                         studioSession = cur.copy(
                             previewBundle = nextBundle,
-                            customTiles = cur.customTiles + (slot to croppedBitmap),
+                            customTiles = cur.customTiles + (slot to safeCropped),
                             customScale = nextScale,
                             renderedCustomScale = nextScale,
                             pendingCrop = null,
@@ -1540,15 +1568,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 CompanionIconPackBuilder.saveBundleToPackStage(appCtx, pkg, hqBundle, mode)
                 val preserveList = (current.previewBundle?.allBitmaps().orEmpty()) + aiBase.allBitmaps() + prepared.plateBitmaps()
                 hqBundle.recycleOwnedBitmaps(preserve = preserveList)
-                if (!useDirectCustom) {
-                    CompanionIconPackBuilder.savePackStageMeta(
-                        context = appCtx,
-                        pkg = pkg,
-                        mode = mode,
-                        safeRatio = effectiveRatio,
-                        brandTintWhite = current.brandTintWhite,
-                    )
-                }
+                CompanionIconPackBuilder.savePackStageMeta(
+                    context = appCtx,
+                    pkg = pkg,
+                    mode = mode,
+                    safeRatio = if (useDirectCustom) null else effectiveRatio,
+                    brandTintWhite = if (useDirectCustom) null else current.brandTintWhite,
+                    customArtwork = useDirectCustom,
+                )
                 val nextPackStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
                 val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
                 closeStudio()
@@ -2558,17 +2585,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         runCatching {
             val layers = PureIconScanner.extractRawLayers(appCtx, pkg) ?: return@runCatching
-            val prepared = composer.prepareLayers(layers)
-            val baseBundle = composer.composePrepared(prepared, _state.value.styleConfig)
-            baseBundle.writeModeToDirectory(targetDir, mode)
-            baseBundle.recycleOwnedBitmaps(preserve = prepared.plateBitmaps())
-            prepared.recycle(includePlates = true)
-            layers.fg432?.recycle()
-            layers.bg432?.recycle()
-            layers.full432?.recycle()
-            layers.legacy432?.recycle()
-            layers.uxFg432?.recycle()
-            layers.preview240.recycle()
+            try {
+                val baseBundle = composer.composeSingleMode(
+                    layers = layers,
+                    mode = mode,
+                    config = _state.value.styleConfig,
+                    includeLargeTiles = true,
+                )
+                baseBundle.writeModeToDirectory(targetDir, mode)
+                baseBundle.recycleOwnedBitmaps()
+            } finally {
+                layers.recycleAll()
+            }
         }
     }
 
@@ -2692,7 +2720,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val appCtx = getApplication<Application>()
                 val pkg = current.app.packageName
                 CompanionIconPackBuilder.saveBundleToPackStage(appCtx, pkg, draft.bundle, mode)
-                CompanionIconPackBuilder.savePackStageMeta(appCtx, pkg, mode, draft.safeRatio, null)
+                CompanionIconPackBuilder.savePackStageMeta(
+                    context = appCtx,
+                    pkg = pkg,
+                    mode = mode,
+                    safeRatio = draft.safeRatio,
+                    brandTintWhite = null,
+                    customArtwork = true,
+                )
                 val nextPackStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
                 val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
                 _state.update { st ->
@@ -2742,12 +2777,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     runCatching {
                         val layers = PureIconScanner.extractRawLayers(getApplication(), app.packageName) ?: return@runCatching
-                        val bundle = composer.compose(layers, snap.styleConfig)
-                        bundle.writeModeToDirectory(File(generatedRoot, app.packageName), mode)
-                        bundle.recycleOwnedBitmaps()
-                        deployedPkgs.add(app.packageName)
-                        layers.fg432?.recycle(); layers.bg432?.recycle(); layers.full432?.recycle()
-                        layers.legacy432?.recycle(); layers.uxFg432?.recycle(); layers.preview240.recycle()
+                        try {
+                            val bundle = composer.composeSingleMode(
+                                layers = layers,
+                                mode = mode,
+                                config = snap.styleConfig,
+                                includeLargeTiles = true,
+                            )
+                            bundle.writeModeToDirectory(File(generatedRoot, app.packageName), mode)
+                            bundle.recycleOwnedBitmaps()
+                            deployedPkgs.add(app.packageName)
+                        } finally {
+                            layers.recycleAll()
+                        }
                     }
                 }
                 ensureActive()
@@ -2805,13 +2847,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     runCatching {
                         val layers = PureIconScanner.extractRawLayers(appCtx, app.packageName) ?: return@runCatching
-                        val bundle = composer.compose(layers, snap.styleConfig)
-                        bundle.writeModeToDirectory(File(stageRoot, app.packageName), mode)
-                        bundle.recycleOwnedBitmaps()
-                        RootDeployer.saveStagedMeta(appCtx, app.packageName, mode, defaultRatio, defaultTint)
-                        addedCount++
-                        layers.fg432?.recycle(); layers.bg432?.recycle(); layers.full432?.recycle()
-                        layers.legacy432?.recycle(); layers.uxFg432?.recycle(); layers.preview240.recycle()
+                        try {
+                            val bundle = composer.composeSingleMode(
+                                layers = layers,
+                                mode = mode,
+                                config = snap.styleConfig,
+                                includeLargeTiles = true,
+                            )
+                            bundle.writeModeToDirectory(File(stageRoot, app.packageName), mode)
+                            bundle.recycleOwnedBitmaps()
+                            RootDeployer.saveStagedMeta(appCtx, app.packageName, mode, defaultRatio, defaultTint)
+                            addedCount++
+                        } finally {
+                            layers.recycleAll()
+                        }
                     }
                 }
                 ensureActive()
@@ -2891,13 +2940,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     runCatching {
                         val layers = PureIconScanner.extractRawLayers(appCtx, app.packageName) ?: return@runCatching
-                        val bundle = composer.compose(layers, snap.styleConfig)
-                        CompanionIconPackBuilder.saveBundleToPackStage(appCtx, app.packageName, bundle, mode)
-                        bundle.recycleOwnedBitmaps()
-                        CompanionIconPackBuilder.savePackStageMeta(appCtx, app.packageName, mode, defaultRatio, defaultTint)
-                        addedCount++
-                        layers.fg432?.recycle(); layers.bg432?.recycle(); layers.full432?.recycle()
-                        layers.legacy432?.recycle(); layers.uxFg432?.recycle(); layers.preview240.recycle()
+                        try {
+                            val bundle = composer.composeSingleMode(
+                                layers = layers,
+                                mode = mode,
+                                config = snap.styleConfig,
+                                includeLargeTiles = false,
+                            )
+                            CompanionIconPackBuilder.saveBundleToPackStage(appCtx, app.packageName, bundle, mode)
+                            bundle.recycleOwnedBitmaps()
+                            CompanionIconPackBuilder.savePackStageMeta(appCtx, app.packageName, mode, defaultRatio, defaultTint)
+                            addedCount++
+                        } finally {
+                            layers.recycleAll()
+                        }
                     }
                 }
                 ensureActive()
@@ -3295,6 +3351,125 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 onFailure = { e ->
                     AppDiagnosticLogger.error("RootRestore", "还原默认图标失败 target=$label", e)
                     postSnack("还原失败：${e.message}")
+                },
+            )
+        }
+    }
+
+    /**
+     * Restores ONLY the currently selected packages in [mode] back to their default icons
+     * without affecting any other style (`DARK` / `ART_PLUS` / `MONET`) or unselected packages.
+     */
+    fun restoreSelectedAppsForMode(mode: IconTargetMode) {
+        if (batchJob?.isActive == true || _state.value.busyMessage != null) return
+        val snap = _state.value
+        val sel = snap.selectedForLocal(mode)
+        if (sel.isEmpty()) return
+
+        if (snap.workMode == WorkMode.NORMAL) {
+            val installedInMode = snap.installedPackStatus.adaptedPackagesFor(mode)
+            val stagedInMode = snap.packStagedByMode.forMode(mode)
+            val targets = sel.filterTo(LinkedHashSet()) { it in installedInMode || it in stagedInMode }
+            if (targets.isEmpty()) return
+            exitLocalMultiSelect()
+
+            if ((targets intersect installedInMode).isEmpty()) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    val appCtx = getApplication<Application>()
+                    CompanionIconPackBuilder.removePackStagedPackages(appCtx, targets, mode = mode)
+                    val nextStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
+                    val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+                    _state.update {
+                        it.copy(
+                            packStagedByMode = nextStaged,
+                            packPendingByMode = nextPending,
+                        )
+                    }
+                    postSnack("已恢复 ${targets.size} 项默认图标")
+                }
+            } else {
+                runWithInstallPermission {
+                    viewModelScope.launch(Dispatchers.Default) {
+                        val appCtx = getApplication<Application>()
+                        val corner = _state.value.packCornerPreset
+                        _state.update { it.copy(busyMessage = "正在恢复 ${targets.size} 项默认图标并重新构建…") }
+                        val res = try {
+                            withContext(Dispatchers.IO) {
+                                val apkRes = CompanionIconPackBuilder.removeInstalledPackagesAndRebuildApk(
+                                    context = appCtx,
+                                    packagesToRemove = targets,
+                                    fallbackCornerPreset = corner,
+                                    targetMode = mode,
+                                )
+                                val nextStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
+                                val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+                                _state.update {
+                                    it.copy(
+                                        packStagedByMode = nextStaged,
+                                        packPendingByMode = nextPending,
+                                    )
+                                }
+                                apkRes
+                            }
+                        } finally {
+                            _state.update { it.copy(busyMessage = null) }
+                        }
+                        res.fold(
+                            onSuccess = { apkFile ->
+                                AppDiagnosticLogger.info(
+                                    "IconPack",
+                                    "按风格恢复 ${targets.size} 项默认图标重构成功 mode=${mode.name}",
+                                )
+                                triggerPackInstallOnMain(apkFile)
+                            },
+                            onFailure = { e ->
+                                AppDiagnosticLogger.error(
+                                    "IconPack",
+                                    "按风格恢复默认图标重构失败 mode=${mode.name}, count=${targets.size}",
+                                    e,
+                                )
+                                postSnack(e.message ?: "恢复默认失败")
+                            },
+                        )
+                    }
+                }
+            }
+            return
+        }
+
+        val restorableInMode = snap.uxRestorableFor(mode) + snap.managedByMode.forMode(mode)
+        val targets = sel.filterTo(LinkedHashSet()) { it in restorableInMode }
+        if (targets.isEmpty()) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busyMessage = "正在恢复 ${targets.size} 项默认图标…") }
+            val res = try {
+                RootDeployer.restoreToOfficialDefaults(
+                    context = getApplication(),
+                    mode = mode,
+                    refreshLauncher = true,
+                    packages = targets,
+                )
+            } finally {
+                _state.update { it.copy(busyMessage = null) }
+            }
+            exitLocalMultiSelect()
+            res.fold(
+                onSuccess = { cnt ->
+                    AppDiagnosticLogger.info(
+                        "RootRestore",
+                        "批量恢复所选默认图标成功 mode=${mode.name}, selected=${targets.size}, affected=$cnt",
+                    )
+                    postSnack("已恢复 $cnt 项默认图标")
+                    refreshAppList()
+                },
+                onFailure = { e ->
+                    AppDiagnosticLogger.error(
+                        "RootRestore",
+                        "批量恢复所选默认图标失败 mode=${mode.name}, count=${targets.size}",
+                        e,
+                    )
+                    postSnack("恢复默认失败：${e.message}")
                 },
             )
         }
@@ -4036,8 +4211,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
-        fun isAppAdaptedInUx(app: AppIconEntry, mode: IconTargetMode, managed: ManagedByMode): Boolean =
+        fun isAppAdaptedInUx(
+            app: AppIconEntry,
+            mode: IconTargetMode,
+            managed: ManagedByMode,
+            hasRoot: Boolean = false,
+        ): Boolean = if (hasRoot) {
+            app.hasUxFor(mode)
+        } else {
             app.hasUxFor(mode) || managed.forMode(mode).contains(app.packageName)
+        }
 
         fun isAppAdaptedInPack(
             app: AppIconEntry,
@@ -4062,6 +4245,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             targetMode: IconTargetMode,
             adaptedTab: AdaptedFilterTab,
             query: String,
+            hasRoot: Boolean = false,
         ): List<AppIconEntry> {
             val q = query.trim()
             if (adaptedTab == AdaptedFilterTab.STAGED) {
@@ -4079,15 +4263,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             return apps.filter { app ->
-                val isNativelyAdapted = isAppNativelyAdapted(app, targetMode)
-                val isCustomAdapted = if (workMode == WorkMode.NORMAL) {
+                val isAdaptedForMode = if (workMode == WorkMode.NORMAL) {
+                    // When a third-party icon pack is active on ColorOS Launcher, native `uxicons` /
+                    // APK `<monochrome>` / `-night` icons do NOT take effect unless included in the pack.
                     isAppAdaptedInPack(app, targetMode, packStatus)
                 } else {
-                    isAppAdaptedInUx(app, targetMode, managed)
+                    isAppAdaptedInUx(app, targetMode, managed, hasRoot) ||
+                        isAppNativelyAdapted(app, targetMode)
                 }
                 val matchTab = when (adaptedTab) {
-                    AdaptedFilterTab.UNADAPTED -> !isNativelyAdapted && !isCustomAdapted
-                    AdaptedFilterTab.ADAPTED -> isCustomAdapted || isNativelyAdapted
+                    AdaptedFilterTab.UNADAPTED -> !isAdaptedForMode
+                    AdaptedFilterTab.ADAPTED -> isAdaptedForMode
                     AdaptedFilterTab.STAGED -> false
                 }
                 matchTab && (

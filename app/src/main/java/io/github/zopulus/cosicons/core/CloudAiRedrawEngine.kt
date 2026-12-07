@@ -2,7 +2,6 @@ package io.github.zopulus.cosicons.core
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.RectF
@@ -1247,7 +1246,7 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         } ?: throw IllegalArgumentException("无法读取所选文件")
 
         if (isRasterImage) {
-            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+            val decoded = SafeBitmaps.decodeByteArray(rawBytes, maxEdge = 1024)
                 ?: throw IllegalArgumentException("无法解析所选图片")
             val maxEdge = maxOf(decoded.width, decoded.height)
             val normalized = if (maxEdge > 1024) {
@@ -1370,8 +1369,7 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
             originalPreview
         } else {
             val layers = PureIconScanner.extractRawLayers(context, packageName)
-            layers?.fg432?.recycle(); layers?.bg432?.recycle(); layers?.full432?.recycle()
-            layers?.legacy432?.recycle(); layers?.uxFg432?.recycle()
+            layers?.recycleNonPreviewLayers()
             (layers?.preview240 ?: Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888)).also {
                 tempLoadedPreview = it
             }
@@ -2098,7 +2096,7 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                 val cleanB64 = rawB64.replace("\\s".toRegex(), "")
                 val decoded = runCatching {
                     val bytes = Base64.decode(cleanB64, Base64.DEFAULT)
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    SafeBitmaps.decodeByteArray(bytes, maxEdge = 1536)
                 }.getOrNull()
                 if (decoded != null) {
                     val updated = composer.composeFromCloudRedraw(decoded, alreadyTransparentForeground = false, targetMode, baseBundle, styleConfig)
@@ -2109,7 +2107,7 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                 val decoded = runCatching {
                     val (dlCode, bytes) = executeHttpBytes(Request.Builder().url(imgUrl).build())
                     if (dlCode in 200..299 && bytes.isNotEmpty()) {
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        SafeBitmaps.decodeByteArray(bytes, maxEdge = 1536)
                     } else {
                         null
                     }
@@ -2710,7 +2708,7 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                     val b64 = item.optCleanString("result")
                     if (b64.isNotEmpty()) {
                         val bytes = Base64.decode(b64, Base64.DEFAULT)
-                        generatedBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        generatedBmp = SafeBitmaps.decodeByteArray(bytes, maxEdge = 1536)
                     }
                 }
                 val content = item.optJSONArray("content") ?: continue
@@ -2943,7 +2941,7 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         val b64 = dataObj.optCleanString("b64_json")
         if (b64.isNotEmpty()) {
             val bytes = Base64.decode(b64, Base64.DEFAULT)
-            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            return SafeBitmaps.decodeByteArray(bytes, maxEdge = 1536)
                 ?: throw IllegalStateException("无法解码返回的 Base64 图像")
         }
         val url = dataObj.optCleanString("url")
@@ -2953,7 +2951,7 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
             if (dlCode !in 200..299 || bytes.isEmpty()) {
                 throw IllegalStateException("下载生成图片失败 (HTTP $dlCode)")
             }
-            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            return SafeBitmaps.decodeByteArray(bytes, maxEdge = 1536)
                 ?: throw IllegalStateException("无法解码下载的生成图片")
         }
         throw IllegalStateException("接口响应未包含图像数据")
@@ -3094,7 +3092,7 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                 val imgB64 = inline.optCleanString("data")
                 if (imgB64.isNotEmpty()) {
                     val bytes = Base64.decode(imgB64, Base64.DEFAULT)
-                    nativeBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    nativeBmp = SafeBitmaps.decodeByteArray(bytes, maxEdge = 1536)
                 }
             }
             combinedText.append(part.optCleanString("text"))
@@ -3212,7 +3210,7 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         fun copyPrevIfUnused(newBmp: Bitmap?, prevBmp: Bitmap?): Bitmap? {
             if (newBmp != null) return newBmp
             if (prevBmp != null && !prevBmp.isRecycled) {
-                return prevBmp.copy(Bitmap.Config.ARGB_8888, false)
+                return SafeBitmaps.copySoftwareArgb(prevBmp)
             }
             return null
         }
@@ -3239,8 +3237,8 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         }
 
         if (parsed.svg1x1 == null && previousAssets != null && !previousAssets.rawBitmap.isRecycled) {
-            val rawCopy = previousAssets.rawBitmap.copy(Bitmap.Config.ARGB_8888, false)
-            val artBgCopy = previousAssets.artBgBitmap?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, false)
+            val rawCopy = SafeBitmaps.copySoftwareArgb(previousAssets.rawBitmap)
+            val artBgCopy = previousAssets.artBgBitmap?.takeIf { !it.isRecycled }?.let { SafeBitmaps.copySoftwareArgb(it) }
             val updated = composer.composeFromCloudRedraw(
                 aiBitmap = rawCopy,
                 alreadyTransparentForeground = previousAssets.transparentForeground,

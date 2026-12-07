@@ -2,7 +2,6 @@ package io.github.zopulus.cosicons
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.util.Base64
 import io.github.zopulus.cosicons.core.AiRedrawBackend
 import io.github.zopulus.cosicons.core.AppIconEntry
@@ -11,6 +10,7 @@ import io.github.zopulus.cosicons.core.CloudChatAttachment
 import io.github.zopulus.cosicons.core.CloudMultiRatioSlots
 import io.github.zopulus.cosicons.core.CustomTileSlot
 import io.github.zopulus.cosicons.core.IconTargetMode
+import io.github.zopulus.cosicons.core.SafeBitmaps
 import io.github.zopulus.cosicons.core.StudioStyleConfig
 import io.github.zopulus.cosicons.core.UnifiedIconComposer
 import org.json.JSONArray
@@ -277,10 +277,6 @@ internal object AiChatHistoryStore {
                 }
             }
 
-            val decodeOpts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-
             var maxId = 0L
             val messagesArr = rootJson.optJSONArray("messages") ?: JSONArray()
             val restoredMessages = ArrayList<CloudChatMessage>(messagesArr.length())
@@ -315,7 +311,7 @@ internal object AiChatHistoryStore {
                         val thumbName = aObj.optString("thumbFile", "")
                         val thumbFile = if (thumbName.isNotEmpty()) File(pkgDir, thumbName) else null
                         val thumbBytes = thumbFile?.takeIf { it.isFile }?.let { runCatching { it.readBytes() }.getOrNull() }
-                        val thumbBmp = thumbBytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size, decodeOpts) }
+                        val thumbBmp = thumbBytes?.let { SafeBitmaps.decodeByteArray(it, maxEdge = 512) }
                         val isImage = aObj.optBoolean("isImage", false)
                         val b64 = if (isImage && thumbBytes != null) Base64.encodeToString(thumbBytes, Base64.NO_WRAP) else ""
                         attachments.add(
@@ -337,13 +333,13 @@ internal object AiChatHistoryStore {
                 if (snapObj != null) {
                     val rawName = snapObj.optString("rawFile", "")
                     val rawFile = if (rawName.isNotEmpty()) File(pkgDir, rawName) else null
-                    val rawBmp = rawFile?.takeIf { it.isFile }?.let { BitmapFactory.decodeFile(it.absolutePath, decodeOpts) }
+                    val rawBmp = rawFile?.takeIf { it.isFile }?.let { SafeBitmaps.decodeFile(it, maxEdge = 1536) }
                     if (rawBmp != null) {
                         fun loadOptBmp(key: String): Bitmap? {
                             val fn = snapObj.optString(key, "")
                             if (fn.isEmpty()) return null
                             val f = File(pkgDir, fn)
-                            return if (f.isFile) BitmapFactory.decodeFile(f.absolutePath, decodeOpts) else null
+                            return if (f.isFile) SafeBitmaps.decodeFile(f, maxEdge = 1536) else null
                         }
                         val artBgBmp = loadOptBmp("artBgFile")
                         val loadedSlots = CloudMultiRatioSlots(

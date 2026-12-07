@@ -223,6 +223,10 @@ class PreparedIconLayers internal constructor(
     internal val domeParams: FloatArray? = null,
     internal val darkBgOverride342: Bitmap? = null,
     internal val preserveNativeScaleCap: Boolean = false,
+    internal val officialRecNight240: Bitmap? = null,
+    internal val officialOpaqueDark240: Bitmap? = null,
+    internal val officialRecFg240: Bitmap? = null,
+    internal val officialMonochrome240: Bitmap? = null,
     internal val recBg240: Bitmap,
     internal val recBg1x2: Bitmap,
     internal val recBg2x1: Bitmap,
@@ -241,6 +245,10 @@ class PreparedIconLayers internal constructor(
         if (darkBgOverride342 != null && !darkBgOverride342.isRecycled) {
             darkBgOverride342.recycle()
         }
+        officialRecNight240?.let { if (!it.isRecycled) it.recycle() }
+        officialOpaqueDark240?.let { if (!it.isRecycled) it.recycle() }
+        officialRecFg240?.let { if (!it.isRecycled) it.recycle() }
+        officialMonochrome240?.let { if (!it.isRecycled) it.recycle() }
         if (includePlates) {
             for (b in plateBitmaps()) {
                 if (!b.isRecycled) b.recycle()
@@ -529,15 +537,30 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             null
         }
         val isHorizSplit = ai.splitCenterY != null
-        val recBg240 = ai.recBgOverride342?.let { buildExtendedMapPlate(it, 240, 240) }
+        val romBg = layers.romRecBg240?.takeIf { !it.isRecycled }
+        val romBgEdgeColors = romBg?.let { sampleCustomEdgePlateColors(it) }
+        val recBg240 = romBg?.let(SafeBitmaps::copySoftwareArgb)
+            ?: ai.recBgOverride342?.let { buildExtendedMapPlate(it, 240, 240) }
             ?: buildCleanOrSplitPlate(ai.plateTopColor, ai.plateBotColor, ai.splitRightTopColor, ai.splitRightBotColor, 240, 240, isHorizSplit)
-        val recBg1x2 = ai.recBgOverride342?.let { buildExtendedMapPlate(it, 240, 820) }
+        val recBg1x2 = romBgEdgeColors?.let { (t, b) -> buildCleanGradientPlate(t, b, 240, 820) }
+            ?: ai.recBgOverride342?.let { buildExtendedMapPlate(it, 240, 820) }
             ?: buildCleanOrSplitPlate(ai.plateTopColor, ai.plateBotColor, ai.splitRightTopColor, ai.splitRightBotColor, 240, 820, isHorizSplit)
-        val recBg2x1 = ai.recBgOverride342?.let { buildExtendedMapPlate(it, 820, 240) }
+        val recBg2x1 = romBgEdgeColors?.let { (t, b) -> buildCleanGradientPlate(t, b, 820, 240) }
+            ?: ai.recBgOverride342?.let { buildExtendedMapPlate(it, 820, 240) }
             ?: buildCleanOrSplitPlate(ai.plateTopColor, ai.plateBotColor, ai.splitRightTopColor, ai.splitRightBotColor, 820, 240, isHorizSplit)
-        val recBg2x2 = ai.recBgOverride342?.let { buildExtendedMapPlate(it, 704, 704) }
+        val recBg2x2 = romBgEdgeColors?.let { (t, b) -> buildCleanGradientPlate(t, b, 704, 704) }
+            ?: ai.recBgOverride342?.let { buildExtendedMapPlate(it, 704, 704) }
             ?: buildCleanOrSplitPlate(ai.plateTopColor, ai.plateBotColor, ai.splitRightTopColor, ai.splitRightBotColor, 704, 704, isHorizSplit)
         ai.recBgOverride342?.let { if (!it.isRecycled) it.recycle() }
+
+        val officialRecNight = layers.romRecNight240?.takeIf { !it.isRecycled }?.let(SafeBitmaps::copySoftwareArgb)
+        val officialOpaqueDark = (layers.romNsd240 ?: layers.nativeDark240)
+            ?.takeIf { officialRecNight == null && !it.isRecycled }
+            ?.let(SafeBitmaps::copySoftwareArgb)
+        val officialRecFg = layers.romRecFg240?.takeIf { !it.isRecycled }?.let(SafeBitmaps::copySoftwareArgb)
+        val officialMono = (layers.romMonochrome240 ?: layers.nativeMonochrome240)
+            ?.takeIf { !it.isRecycled }
+            ?.let(SafeBitmaps::copySoftwareArgb)
 
         return PreparedIconLayers(
             fgRgba342 = ai.fgRgba342,
@@ -562,6 +585,10 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             domeParams = ai.domeParams,
             darkBgOverride342 = ai.darkBgOverride342,
             preserveNativeScaleCap = ai.preserveNativeScaleCap,
+            officialRecNight240 = officialRecNight,
+            officialOpaqueDark240 = officialOpaqueDark,
+            officialRecFg240 = officialRecFg,
+            officialMonochrome240 = officialMono,
             recBg240 = recBg240,
             recBg1x2 = recBg1x2,
             recBg2x1 = recBg2x1,
@@ -902,48 +929,92 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         return Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
     }
 
-    fun compose(layers: RawIconLayers, config: StudioStyleConfig = StudioStyleConfig()): GeneratedStudioBundle {
+    /**
+     * High-ROI single-mode batch composer:
+     * 1. Bypasses `U²-Netp` ONNX inference and `342×342` flood segmentation completely whenever [layers]
+     *    already carries authoritative ROM preset or APK-native layers for [mode];
+     * 2. Renders **only** [mode] (and skips `1×2`, `2×1`, `2×2` capsule/master Lanczos renders when
+     *    [includeLargeTiles] is `false`, e.g. Normal Mode `1×1` companion icon pack builds).
+     */
+    fun composeSingleMode(
+        layers: RawIconLayers,
+        mode: IconTargetMode,
+        config: StudioStyleConfig = StudioStyleConfig(),
+        includeLargeTiles: Boolean = true,
+    ): GeneratedStudioBundle {
+        val filterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        when (mode) {
+            IconTargetMode.DARK -> {
+                val darkMult = (config.darkSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
+                layers.romRecNight240?.takeIf { !it.isRecycled }?.let { srcNightFg ->
+                    val (nsd, darkPack, recNight, n1x2, n2x1, n2x2) = renderOfficialRecNightSet(srcNightFg, darkMult, config.darkBgColor, includeLargeTiles)
+                    return emptyStubBundle.copy(
+                        nsd240 = nsd,
+                        darkPack240 = darkPack,
+                        recNight240 = recNight,
+                        recNight1x2 = n1x2,
+                        recNight2x1 = n2x1,
+                        recNight2x2 = n2x2,
+                    )
+                }
+                (layers.romNsd240 ?: layers.nativeDark240)?.takeIf { !it.isRecycled }?.let { srcOpaque ->
+                    val (nsd, darkPack, recNight, n1x2, n2x1, n2x2) = renderOfficialOpaqueDarkSet(srcOpaque, darkMult, includeLargeTiles)
+                    return emptyStubBundle.copy(
+                        nsd240 = nsd,
+                        darkPack240 = darkPack,
+                        recNight240 = recNight,
+                        recNight1x2 = n1x2,
+                        recNight2x1 = n2x1,
+                        recNight2x2 = n2x2,
+                    )
+                }
+            }
+            IconTargetMode.MONET -> {
+                val monetMult = (config.monetSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
+                (layers.romMonochrome240 ?: layers.nativeMonochrome240)?.takeIf { !it.isRecycled }?.let { srcMono ->
+                    val (m240, mVp190, m1x2, m2x1, m2x2) = renderOfficialMonochromeSet(srcMono, monetMult, includeLargeTiles)
+                    return emptyStubBundle.copy(
+                        monochrome240 = m240,
+                        monoViewport190 = mVp190,
+                        monochrome1x2 = m1x2,
+                        monochrome2x1 = m2x1,
+                        monochrome2x2 = m2x2,
+                    )
+                }
+            }
+            IconTargetMode.ART_PLUS -> {
+                val srcArtFg = layers.romRecFg240?.takeIf { !it.isRecycled }
+                val srcArtBg = layers.romRecBg240?.takeIf { !it.isRecycled }
+                if (srcArtFg != null && (srcArtBg != null || isBitmapPerimeterOpaque(srcArtFg))) {
+                    val artMult = (config.artSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
+                    val (fg240, fg1x2, fg2x1, fg2x2) = renderOfficialArtFgSet(srcArtFg, artMult, includeLargeTiles)
+                    val (topC, botC) = sampleCustomEdgePlateColors(srcArtBg ?: srcArtFg)
+                    val bg240 = srcArtBg?.let(SafeBitmaps::copySoftwareArgb) ?: buildCleanGradientPlate(topC, botC, 240, 240)
+                    val bg1x2 = if (includeLargeTiles) buildCleanGradientPlate(topC, botC, 240, 820) else stubBitmap1x1
+                    val bg2x1 = if (includeLargeTiles) buildCleanGradientPlate(topC, botC, 820, 240) else stubBitmap1x1
+                    val bg2x2 = if (includeLargeTiles) buildCleanGradientPlate(topC, botC, 704, 704) else stubBitmap1x1
+                    val preview = compositeFgOverBg(bg240, fg240, filterPaint)
+                    return emptyStubBundle.copy(
+                        artPreview240 = preview,
+                        recFg240 = fg240,
+                        recFg1x2 = fg1x2,
+                        recFg2x1 = fg2x1,
+                        recFg2x2 = fg2x2,
+                        recBg240 = bg240,
+                        recBg1x2 = bg1x2,
+                        recBg2x1 = bg2x1,
+                        recBg2x2 = bg2x2,
+                    )
+                }
+            }
+        }
+
         val prepared = prepareLayers(layers)
         return try {
-            composePrepared(prepared, config)
+            recomposeSingleMode(prepared, emptyStubBundle, mode, config, includeLargeTiles = includeLargeTiles)
         } finally {
-            prepared.recycle(includePlates = false)
+            prepared.recycle(includePlates = mode != IconTargetMode.ART_PLUS)
         }
-    }
-
-    fun composePrepared(
-        prepared: PreparedIconLayers,
-        config: StudioStyleConfig = StudioStyleConfig(),
-    ): GeneratedStudioBundle {
-        val (nsd240, darkPack240, recNight240, recNight1x2, recNight2x1, recNight2x2) = renderDarkSet(prepared, config)
-        val (recFg240, recFg1x2, recFg2x1, recFg2x2) = renderArtForegroundSet(prepared, config)
-        val (mono240, monoVp190, mono1x2, mono2x1, mono2x2) = renderMonetSet(prepared, config)
-
-        val filterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val artPreview240 = compositeFgOverBg(prepared.recBg240, recFg240, filterPaint)
-
-        return GeneratedStudioBundle(
-            nsd240 = nsd240,
-            darkPack240 = darkPack240,
-            recNight240 = recNight240,
-            recNight1x2 = recNight1x2,
-            recNight2x1 = recNight2x1,
-            recNight2x2 = recNight2x2,
-            monochrome240 = mono240,
-            monoViewport190 = monoVp190,
-            monochrome1x2 = mono1x2,
-            monochrome2x1 = mono2x1,
-            monochrome2x2 = mono2x2,
-            artPreview240 = artPreview240,
-            recFg240 = recFg240,
-            recFg1x2 = recFg1x2,
-            recFg2x1 = recFg2x1,
-            recFg2x2 = recFg2x2,
-            recBg240 = prepared.recBg240,
-            recBg1x2 = prepared.recBg1x2,
-            recBg2x1 = prepared.recBg2x1,
-            recBg2x2 = prepared.recBg2x2,
-        )
     }
 
     fun recomposeSingleMode(
@@ -951,9 +1022,10 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         baseBundle: GeneratedStudioBundle,
         mode: IconTargetMode,
         config: StudioStyleConfig,
+        includeLargeTiles: Boolean = true,
     ): GeneratedStudioBundle = when (mode) {
         IconTargetMode.DARK -> {
-            val (nsd240, darkPack240, recNight240, recNight1x2, recNight2x1, recNight2x2) = renderDarkSet(prepared, config)
+            val (nsd240, darkPack240, recNight240, recNight1x2, recNight2x1, recNight2x2) = renderDarkSet(prepared, config, includeLargeTiles)
             baseBundle.copy(
                 nsd240 = nsd240,
                 darkPack240 = darkPack240,
@@ -964,7 +1036,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             )
         }
         IconTargetMode.ART_PLUS -> {
-            val (recFg240, recFg1x2, recFg2x1, recFg2x2) = renderArtForegroundSet(prepared, config)
+            val (recFg240, recFg1x2, recFg2x1, recFg2x2) = renderArtForegroundSet(prepared, config, includeLargeTiles)
             val filterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             baseBundle.copy(
                 artPreview240 = compositeFgOverBg(prepared.recBg240, recFg240, filterPaint),
@@ -979,7 +1051,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             )
         }
         IconTargetMode.MONET -> {
-            val (mono240, monoVp190, mono1x2, mono2x1, mono2x2) = renderMonetSet(prepared, config)
+            val (mono240, monoVp190, mono1x2, mono2x1, mono2x2) = renderMonetSet(prepared, config, includeLargeTiles)
             baseBundle.copy(
                 monochrome240 = mono240,
                 monoViewport190 = monoVp190,
@@ -1022,10 +1094,142 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             }
         }
 
+    private fun renderOfficialRecNightSet(
+        srcNightFg: Bitmap,
+        darkMultiplier: Float,
+        darkBgColor: Int,
+        includeLargeTiles: Boolean,
+    ): SixBitmaps {
+        val filterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val recNight240 = if (abs(darkMultiplier - 1f) < 0.008f) {
+            SafeBitmaps.copySoftwareArgb(srcNightFg)
+        } else {
+            renderDirectSquareTile(srcNightFg, 240, darkMultiplier)
+        }
+        val nsd240 = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888).also {
+            Canvas(it).apply {
+                drawColor(darkBgColor)
+                drawBitmap(recNight240, 0f, 0f, filterPaint)
+            }
+        }
+        val darkPack240 = renderOfficialDarkComposite240(recNight240)
+        val recNight2x2 = if (includeLargeTiles) renderDirectSquareTile(srcNightFg, 704, darkMultiplier) else stubBitmap1x1
+        val recNight1x2 = if (includeLargeTiles) renderDirectCapsuleTile(srcNightFg, 240, 820, 240f, 240f, darkMultiplier, extendOpaqueEdges = false) else stubBitmap1x1
+        val recNight2x1 = if (includeLargeTiles) renderDirectCapsuleTile(srcNightFg, 820, 240, 240f, 240f, darkMultiplier, extendOpaqueEdges = false) else stubBitmap1x1
+        return SixBitmaps(nsd240, darkPack240, recNight240, recNight1x2, recNight2x1, recNight2x2)
+    }
+
+    private fun renderOfficialOpaqueDarkSet(
+        srcOpaque: Bitmap,
+        darkMultiplier: Float,
+        includeLargeTiles: Boolean,
+    ): SixBitmaps {
+        val filterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val darkPack240 = if (abs(darkMultiplier - 1f) < 0.008f) {
+            SafeBitmaps.copySoftwareArgb(srcOpaque)
+        } else {
+            Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888).also { out ->
+                val c = Canvas(out)
+                val (topC, botC) = sampleCustomEdgePlateColors(srcOpaque)
+                val plate = buildCleanGradientPlate(topC, botC, 240, 240)
+                c.drawBitmap(plate, 0f, 0f, null)
+                plate.recycle()
+                val tile = renderDirectSquareTile(srcOpaque, 240, darkMultiplier)
+                c.drawBitmap(tile, 0f, 0f, filterPaint)
+                tile.recycle()
+            }
+        }
+        val nsd240 = SafeBitmaps.copySoftwareArgb(darkPack240)
+        val recNight240 = SafeBitmaps.copySoftwareArgb(darkPack240)
+        val recNight2x2 = if (includeLargeTiles) renderDirectSquareTile(srcOpaque, 704, darkMultiplier) else stubBitmap1x1
+        val recNight1x2 = if (includeLargeTiles) renderDirectCapsuleTile(srcOpaque, 240, 820, 240f, 540f, darkMultiplier, extendOpaqueEdges = true) else stubBitmap1x1
+        val recNight2x1 = if (includeLargeTiles) renderDirectCapsuleTile(srcOpaque, 820, 240, 540f, 240f, darkMultiplier, extendOpaqueEdges = true) else stubBitmap1x1
+        return SixBitmaps(nsd240, darkPack240, recNight240, recNight1x2, recNight2x1, recNight2x2)
+    }
+
+    private fun renderOfficialArtFgSet(
+        srcArtFg: Bitmap,
+        artMultiplier: Float,
+        includeLargeTiles: Boolean,
+    ): FourBitmaps {
+        val recFg240 = if (abs(artMultiplier - 1f) < 0.008f) {
+            SafeBitmaps.copySoftwareArgb(srcArtFg)
+        } else {
+            renderDirectSquareTile(srcArtFg, 240, artMultiplier)
+        }
+        val recFg2x2 = if (includeLargeTiles) renderDirectSquareTile(srcArtFg, 704, artMultiplier) else stubBitmap1x1
+        val recFg1x2 = if (includeLargeTiles) renderDirectCapsuleTile(srcArtFg, 240, 820, 240f, 240f, artMultiplier, extendOpaqueEdges = false) else stubBitmap1x1
+        val recFg2x1 = if (includeLargeTiles) renderDirectCapsuleTile(srcArtFg, 820, 240, 240f, 240f, artMultiplier, extendOpaqueEdges = false) else stubBitmap1x1
+        return FourBitmaps(recFg240, recFg1x2, recFg2x1, recFg2x2)
+    }
+
+    private fun renderOfficialMonochromeSet(
+        srcMono240: Bitmap,
+        monetMultiplier: Float,
+        includeLargeTiles: Boolean,
+    ): FiveBitmaps {
+        val filterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val safeMono240 = if (srcMono240.width == 240 && srcMono240.height == 240) {
+            srcMono240
+        } else {
+            Bitmap.createScaledBitmap(srcMono240, 240, 240, true)
+        }
+        val baseVp190 = Bitmap.createBitmap(safeMono240, 25, 25, 190, 190)
+        val monoVp190: Bitmap
+        val mono240: Bitmap
+        if (abs(monetMultiplier - 1f) < 0.008f) {
+            monoVp190 = baseVp190
+            mono240 = SafeBitmaps.copySoftwareArgb(safeMono240)
+        } else {
+            monoVp190 = renderDirectSquareTile(baseVp190, 190, monetMultiplier)
+            if (baseVp190 !== safeMono240) baseVp190.recycle()
+            mono240 = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888).also {
+                Canvas(it).drawBitmap(monoVp190, 25f, 25f, filterPaint)
+            }
+        }
+        if (safeMono240 !== srcMono240) safeMono240.recycle()
+        val mono2x2 = if (includeLargeTiles) {
+            val vp558 = renderDirectSquareTile(monoVp190, 558, 1f)
+            Bitmap.createBitmap(704, 704, Bitmap.Config.ARGB_8888).also {
+                Canvas(it).drawBitmap(vp558, 73f, 73f, filterPaint)
+                vp558.recycle()
+            }
+        } else {
+            stubBitmap1x1
+        }
+        val mono2x1 = if (includeLargeTiles) {
+            Bitmap.createBitmap(820, 240, Bitmap.Config.ARGB_8888).also {
+                Canvas(it).drawBitmap(monoVp190, 315f, 25f, filterPaint)
+            }
+        } else {
+            stubBitmap1x1
+        }
+        val mono1x2 = if (includeLargeTiles) {
+            Bitmap.createBitmap(240, 820, Bitmap.Config.ARGB_8888).also {
+                Canvas(it).drawBitmap(monoVp190, 25f, 315f, filterPaint)
+            }
+        } else {
+            stubBitmap1x1
+        }
+        return FiveBitmaps(mono240, monoVp190, mono1x2, mono2x1, mono2x2)
+    }
+
     private fun renderDarkSet(
         prepared: PreparedIconLayers,
         config: StudioStyleConfig,
+        includeLargeTiles: Boolean = true,
     ): SixBitmaps {
+        val darkMultiplier = (config.darkSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
+        val filterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+        prepared.officialRecNight240?.takeIf { !it.isRecycled }?.let { srcNightFg ->
+            return renderOfficialRecNightSet(srcNightFg, darkMultiplier, config.darkBgColor, includeLargeTiles)
+        }
+
+        prepared.officialOpaqueDark240?.takeIf { !it.isRecycled }?.let { srcOpaque ->
+            return renderOfficialOpaqueDarkSet(srcOpaque, darkMultiplier, includeLargeTiles)
+        }
+
         var ownsDarkFg = false
         val darkFg342: Bitmap = when {
             prepared.darkOverrideFg342 != null -> prepared.darkOverrideFg342
@@ -1046,7 +1250,6 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             }
         }
 
-        val darkMultiplier = (config.darkSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
         val splitCx = prepared.splitCenterX
         val splitCy = prepared.splitCenterY
         val hasEdgeBleed = prepared.bottomBleed || prepared.leftBleed || prepared.rightBleed ||
@@ -1066,7 +1269,6 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             placeCenteredOpticalMaster(darkFg342, MASTER_SIZE, config.darkSafeRatio * prepared.glyphScale, capAtNativeScale = capNativeScale)
         }
 
-        val filterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         val darkFg240Raw = scaleLanczos2Premultiplied(darkMaster704, 240, 240, clampEdge = true)
         val recNight240 = prepared.darkBgOverride342?.let { dbg ->
             buildExtendedMapPlate(dbg, 240, 240).also {
@@ -1082,6 +1284,14 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             }
         }
         val darkPack240 = renderOfficialDarkComposite240(recNight240)
+
+        if (!includeLargeTiles) {
+            darkMaster704.recycle()
+            if (ownsDarkFg && darkFg342 !== prepared.fgRgba342 && darkFg342 !== prepared.darkOverrideFg342 && darkFg342 !== prepared.darkFullBleedHarmonized342) {
+                darkFg342.recycle()
+            }
+            return SixBitmaps(nsd240, darkPack240, recNight240, stubBitmap1x1, stubBitmap1x1, stubBitmap1x1)
+        }
 
         val recNight2x2 = prepared.darkBgOverride342?.let { dbg ->
             buildExtendedMapPlate(dbg, 704, 704).also {
@@ -1135,8 +1345,13 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
     private fun renderArtForegroundSet(
         prepared: PreparedIconLayers,
         config: StudioStyleConfig,
+        includeLargeTiles: Boolean = true,
     ): FourBitmaps {
         val artMultiplier = (config.artSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
+        prepared.officialRecFg240?.takeIf { !it.isRecycled }?.let { srcArtFg ->
+            return renderOfficialArtFgSet(srcArtFg, artMultiplier, includeLargeTiles)
+        }
+
         val splitCx = prepared.splitCenterX
         val splitCy = prepared.splitCenterY
         val hasEdgeBleed = prepared.bottomBleed || prepared.leftBleed || prepared.rightBleed ||
@@ -1157,6 +1372,10 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         }
 
         val recFg240 = scaleLanczos2Premultiplied(artMaster704, 240, 240, clampEdge = true)
+        if (!includeLargeTiles) {
+            artMaster704.recycle()
+            return FourBitmaps(recFg240, stubBitmap1x1, stubBitmap1x1, stubBitmap1x1)
+        }
         val recFg1x2 = if (splitCx != null) {
             renderSplitPlateAlignedColor(prepared.fgRgba342, splitCx, 240, 820, 0.68f * artMultiplier)
         } else if (splitCy != null) {
@@ -1185,8 +1404,13 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
     private fun renderMonetSet(
         prepared: PreparedIconLayers,
         config: StudioStyleConfig,
+        includeLargeTiles: Boolean = true,
     ): FiveBitmaps {
         val monetMultiplier = (config.monetSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
+        prepared.officialMonochrome240?.takeIf { !it.isRecycled }?.let { srcMono240 ->
+            return renderOfficialMonochromeSet(srcMono240, monetMultiplier, includeLargeTiles)
+        }
+
         val monoScale = prepared.glyphScale * monetMultiplier
         val splitCx = prepared.splitCenterX
         val splitCy = prepared.splitCenterY
@@ -1204,6 +1428,9 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             renderMonochromeTile(prepared.monoAlpha432, prepared.bottomBleed, monoScale, 240, 240, 116f, 152f, prepared.leftBleed, prepared.topBleed, prepared.rightBleed)
         }
         val monoVp190 = Bitmap.createBitmap(mono240, 25, 25, 190, 190)
+        if (!includeLargeTiles) {
+            return FiveBitmaps(mono240, monoVp190, stubBitmap1x1, stubBitmap1x1, stubBitmap1x1)
+        }
 
         val mono1x2 = if (splitCx != null) {
             renderSplitPlateAlignedMono(prepared.fgRgba342, splitCx, 240, 820, monoScale, inset190 = false)
@@ -1394,8 +1621,8 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
                     val crop = Bitmap.createBitmap(rawNorm, minX, minY, maxX - minX + 1, maxY - minY + 1)
                     val dw = cw * sc; val dh = ch * sc
                     drawLanczos2Premultiplied(crop, fitted, (outW - dw) * 0.5f, (outH - dh) * 0.5f, dw, dh, clampEdge = false)
-                    crop.recycle()
-                    if (rawNorm !== slotFg) rawNorm.recycle()
+                    if (crop !== slotFg) crop.recycle()
+                    if (rawNorm !== slotFg && rawNorm !== crop) rawNorm.recycle()
                     norm = fitted
                 } else if (lBleed && !rBleed && maxX > 616) {
                     val sc = (610f / maxX.toFloat()).coerceIn(0.65f, 1f)
@@ -1422,8 +1649,8 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
                     val crop = Bitmap.createBitmap(rawNorm, minX, minY, maxX - minX + 1, maxY - minY + 1)
                     val dw = cw * sc; val dh = ch * sc
                     drawLanczos2Premultiplied(crop, fitted, (outW - dw) * 0.5f, (outH - dh) * 0.5f, dw, dh, clampEdge = false)
-                    crop.recycle()
-                    if (rawNorm !== slotFg) rawNorm.recycle()
+                    if (crop !== slotFg) crop.recycle()
+                    if (rawNorm !== slotFg && rawNorm !== crop) rawNorm.recycle()
                     norm = fitted
                 } else if (tBleed && !bBleed && maxY > 616) {
                     val sc = (610f / maxY.toFloat()).coerceIn(0.65f, 1f)
@@ -1450,8 +1677,8 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
                     val crop = Bitmap.createBitmap(rawNorm, minX, minY, maxX - minX + 1, maxY - minY + 1)
                     val dw = cw * sc; val dh = ch * sc
                     drawLanczos2Premultiplied(crop, fitted, (outW - dw) * 0.5f, (outH - dh) * 0.5f, dw, dh, clampEdge = false)
-                    crop.recycle()
-                    if (rawNorm !== slotFg) rawNorm.recycle()
+                    if (crop !== slotFg) crop.recycle()
+                    if (rawNorm !== slotFg && rawNorm !== crop) rawNorm.recycle()
                     norm = fitted
                 } else if (lBleed && !rBleed && maxX > 560) {
                     val sc = (548f / maxX.toFloat()).coerceIn(0.72f, 1f)
@@ -1504,250 +1731,258 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         artBgBitmap: Bitmap? = null,
         multiRatioSlots: CloudMultiRatioSlots? = null,
     ): GeneratedStudioBundle {
-        val effectiveBase = baseBundle ?: emptyStubBundle
-        if (targetMode == IconTargetMode.ART_PLUS && alreadyTransparentForeground && artBgBitmap != null && !artBgBitmap.isRecycled) {
-            val fg342 = Bitmap.createScaledBitmap(aiBitmap, VP, VP, true)
-            val bleed = detectCloudForegroundBleed(fg342)
-            val artMult = (config.artSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
-            val baseFg2x2 = if (bleed.hasAny) {
-                placeBleedMaster(
-                    src342 = fg342,
-                    masterSize = MASTER_SIZE,
-                    scaleMultiplier = artMult,
-                    isFullBleed = false,
-                    leftBleed = bleed.leftBleed,
-                    bottomBleed = bleed.bottomBleed,
-                    topBleed = bleed.topBleed,
-                    rightBleed = bleed.rightBleed,
-                )
-            } else {
-                placeCenteredOpticalMaster(fg342, MASTER_SIZE, config.artSafeRatio)
-            }
-            val recFg240 = scaleLanczos2Premultiplied(baseFg2x2, 240, 240, clampEdge = true)
-            val recFg2x2 = multiRatioSlots?.fg2x2?.takeIf { !it.isRecycled }?.let { s22 ->
-                baseFg2x2.recycle()
-                renderCloudSlotForeground(s22, MASTER_SIZE, MASTER_SIZE, artMult)
-            } ?: baseFg2x2
-            val recFg1x2 = multiRatioSlots?.fg1x2?.takeIf { !it.isRecycled }?.let { s12 ->
-                renderCloudSlotForeground(s12, 240, 820, artMult)
-            } ?: buildColorCapsule(
-                fg342 = fg342,
-                canvasW = 240,
-                canvasH = 820,
-                bottomBleed = bleed.bottomBleed,
-                isFullBleedIllustration = false,
-                scaleMultiplier = artMult,
-                leftBleed = bleed.leftBleed,
-                topBleed = bleed.topBleed,
-                horizSpanBleed = bleed.horizSpanBleed,
-                rightBleed = bleed.rightBleed,
-            )
-            val recFg2x1 = multiRatioSlots?.fg2x1?.takeIf { !it.isRecycled }?.let { s21 ->
-                renderCloudSlotForeground(s21, 820, 240, artMult)
-            } ?: buildColorCapsule(
-                fg342 = fg342,
-                canvasW = 820,
-                canvasH = 240,
-                bottomBleed = bleed.bottomBleed,
-                isFullBleedIllustration = false,
-                scaleMultiplier = artMult,
-                leftBleed = bleed.leftBleed,
-                topBleed = bleed.topBleed,
-                horizSpanBleed = bleed.horizSpanBleed,
-                rightBleed = bleed.rightBleed,
-            )
-            if (fg342 !== aiBitmap) fg342.recycle()
+        val safeAiBitmap = SafeBitmaps.ensureSoftwareArgb(aiBitmap, recycleInputIfConverted = false)
+        val ownsSafeAi = safeAiBitmap !== aiBitmap
+        try {
+            val effectiveBase = baseBundle ?: emptyStubBundle
+            if (targetMode == IconTargetMode.ART_PLUS && alreadyTransparentForeground && artBgBitmap != null && !artBgBitmap.isRecycled) {
+                val safeArtBg = SafeBitmaps.ensureSoftwareArgb(artBgBitmap, recycleInputIfConverted = false)
+                try {
+                    val fg342 = Bitmap.createScaledBitmap(safeAiBitmap, VP, VP, true)
+                    val bleed = detectCloudForegroundBleed(fg342)
+                    val artMult = (config.artSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
+                    val baseFg2x2 = if (bleed.hasAny) {
+                        placeBleedMaster(
+                            src342 = fg342,
+                            masterSize = MASTER_SIZE,
+                            scaleMultiplier = artMult,
+                            isFullBleed = false,
+                            leftBleed = bleed.leftBleed,
+                            bottomBleed = bleed.bottomBleed,
+                            topBleed = bleed.topBleed,
+                            rightBleed = bleed.rightBleed,
+                        )
+                    } else {
+                        placeCenteredOpticalMaster(fg342, MASTER_SIZE, config.artSafeRatio)
+                    }
+                    val recFg240 = scaleLanczos2Premultiplied(baseFg2x2, 240, 240, clampEdge = true)
+                    val recFg2x2 = multiRatioSlots?.fg2x2?.takeIf { !it.isRecycled }?.let { s22 ->
+                        baseFg2x2.recycle()
+                        renderCloudSlotForeground(s22, MASTER_SIZE, MASTER_SIZE, artMult)
+                    } ?: baseFg2x2
+                    val recFg1x2 = multiRatioSlots?.fg1x2?.takeIf { !it.isRecycled }?.let { s12 ->
+                        renderCloudSlotForeground(s12, 240, 820, artMult)
+                    } ?: buildColorCapsule(
+                        fg342 = fg342,
+                        canvasW = 240,
+                        canvasH = 820,
+                        bottomBleed = bleed.bottomBleed,
+                        isFullBleedIllustration = false,
+                        scaleMultiplier = artMult,
+                        leftBleed = bleed.leftBleed,
+                        topBleed = bleed.topBleed,
+                        horizSpanBleed = bleed.horizSpanBleed,
+                        rightBleed = bleed.rightBleed,
+                    )
+                    val recFg2x1 = multiRatioSlots?.fg2x1?.takeIf { !it.isRecycled }?.let { s21 ->
+                        renderCloudSlotForeground(s21, 820, 240, artMult)
+                    } ?: buildColorCapsule(
+                        fg342 = fg342,
+                        canvasW = 820,
+                        canvasH = 240,
+                        bottomBleed = bleed.bottomBleed,
+                        isFullBleedIllustration = false,
+                        scaleMultiplier = artMult,
+                        leftBleed = bleed.leftBleed,
+                        topBleed = bleed.topBleed,
+                        horizSpanBleed = bleed.horizSpanBleed,
+                        rightBleed = bleed.rightBleed,
+                    )
+                    if (fg342 !== safeAiBitmap) fg342.recycle()
 
-            val topC = artBgBitmap.getPixel(artBgBitmap.width / 2, (artBgBitmap.height * 0.12f).toInt().coerceIn(0, artBgBitmap.height - 1))
-            val botC = artBgBitmap.getPixel(artBgBitmap.width / 2, (artBgBitmap.height * 0.88f).toInt().coerceIn(0, artBgBitmap.height - 1))
-            val recBg240 = scaleLanczos2Premultiplied(artBgBitmap, 240, 240, clampEdge = true)
-            val recBg2x2 = multiRatioSlots?.bg2x2?.takeIf { !it.isRecycled }?.let {
-                scaleLanczos2Premultiplied(it, 704, 704, clampEdge = true)
-            } ?: scaleLanczos2Premultiplied(artBgBitmap, 704, 704, clampEdge = true)
-            val recBg1x2 = multiRatioSlots?.bg1x2?.takeIf { !it.isRecycled }?.let {
-                scaleLanczos2Premultiplied(it, 240, 820, clampEdge = true)
-            } ?: buildCleanGradientPlate(topC, botC, 240, 820)
-            val recBg2x1 = multiRatioSlots?.bg2x1?.takeIf { !it.isRecycled }?.let {
-                scaleLanczos2Premultiplied(it, 820, 240, clampEdge = true)
-            } ?: buildCleanGradientPlate(topC, botC, 820, 240)
+                    val topC = safeArtBg.getPixel(safeArtBg.width / 2, (safeArtBg.height * 0.12f).toInt().coerceIn(0, safeArtBg.height - 1))
+                    val botC = safeArtBg.getPixel(safeArtBg.width / 2, (safeArtBg.height * 0.88f).toInt().coerceIn(0, safeArtBg.height - 1))
+                    val recBg240 = scaleLanczos2Premultiplied(safeArtBg, 240, 240, clampEdge = true)
+                    val recBg2x2 = multiRatioSlots?.bg2x2?.takeIf { !it.isRecycled }?.let {
+                        scaleLanczos2Premultiplied(it, 704, 704, clampEdge = true)
+                    } ?: scaleLanczos2Premultiplied(safeArtBg, 704, 704, clampEdge = true)
+                    val recBg1x2 = multiRatioSlots?.bg1x2?.takeIf { !it.isRecycled }?.let {
+                        scaleLanczos2Premultiplied(it, 240, 820, clampEdge = true)
+                    } ?: buildCleanGradientPlate(topC, botC, 240, 820)
+                    val recBg2x1 = multiRatioSlots?.bg2x1?.takeIf { !it.isRecycled }?.let {
+                        scaleLanczos2Premultiplied(it, 820, 240, clampEdge = true)
+                    } ?: buildCleanGradientPlate(topC, botC, 820, 240)
 
-            val filterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-            return effectiveBase.copy(
-                artPreview240 = compositeFgOverBg(recBg240, recFg240, filterPaint),
-                recFg240 = recFg240,
-                recFg1x2 = recFg1x2,
-                recFg2x1 = recFg2x1,
-                recFg2x2 = recFg2x2,
-                recBg240 = recBg240,
-                recBg1x2 = recBg1x2,
-                recBg2x1 = recBg2x1,
-                recBg2x2 = recBg2x2,
-            )
-        }
-        if (targetMode == IconTargetMode.MONET && alreadyTransparentForeground) {
-            val s342 = Bitmap.createScaledBitmap(aiBitmap, VP, VP, true)
-            val bleed = detectCloudForegroundBleed(s342)
-            val px = IntArray(VP_N)
-            s342.getPixels(px, 0, VP, 0, 0, VP, VP)
-            if (s342 !== aiBitmap) s342.recycle()
-            val alpha342 = FloatArray(VP_N) { ((px[it] ushr 24) and 0xFF).toFloat() }
-            val mono432 = embed342Into432WithBleed(alpha342, bleed)
-            val monoScale = (config.monetSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
-            val m240 = renderMonochromeTile(
-                monoAlpha432 = mono432,
-                bottomBleed = bleed.bottomBleed,
-                glyphScale = monoScale,
-                canvasW = 240,
-                canvasH = 240,
-                targetBox = 116f,
-                maxBox = 152f,
-                leftBleed = bleed.leftBleed,
-                topBleed = bleed.topBleed,
-                rightBleed = bleed.rightBleed,
-            )
-            val mVp190 = Bitmap.createBitmap(m240, 25, 25, 190, 190)
-            val m1x2 = multiRatioSlots?.fg1x2?.takeIf { !it.isRecycled }?.let { s12 ->
-                renderCloudSlotForeground(s12, 240, 820, monoScale, monochromeOnly = true)
-            } ?: renderMonochromeTile(
-                monoAlpha432 = mono432,
-                bottomBleed = bleed.bottomBleed,
-                glyphScale = monoScale,
-                canvasW = 240,
-                canvasH = 820,
-                targetBox = 162f,
-                maxBox = 200f,
-                leftBleed = bleed.leftBleed,
-                topBleed = bleed.topBleed,
-                rightBleed = bleed.rightBleed,
-            )
-            val m2x1 = multiRatioSlots?.fg2x1?.takeIf { !it.isRecycled }?.let { s21 ->
-                renderCloudSlotForeground(s21, 820, 240, monoScale, monochromeOnly = true)
-            } ?: renderMonochromeTile(
-                monoAlpha432 = mono432,
-                bottomBleed = bleed.bottomBleed,
-                glyphScale = monoScale,
-                canvasW = 820,
-                canvasH = 240,
-                targetBox = 162f,
-                maxBox = 200f,
-                leftBleed = bleed.leftBleed,
-                topBleed = bleed.topBleed,
-                rightBleed = bleed.rightBleed,
-            )
-            val m2x2 = multiRatioSlots?.fg2x2?.takeIf { !it.isRecycled }?.let { s22 ->
-                renderCloudSlotForeground(s22, 704, 704, monoScale, monochromeOnly = true)
-            } ?: renderMonochromeTile(
-                monoAlpha432 = mono432,
-                bottomBleed = bleed.bottomBleed,
-                glyphScale = monoScale,
-                canvasW = 704,
-                canvasH = 704,
-                targetBox = 338f,
-                maxBox = 424f,
-                leftBleed = bleed.leftBleed,
-                topBleed = bleed.topBleed,
-                rightBleed = bleed.rightBleed,
-            )
-            return effectiveBase.copy(
-                monochrome240 = m240,
-                monoViewport190 = mVp190,
-                monochrome1x2 = m1x2,
-                monochrome2x1 = m2x1,
-                monochrome2x2 = m2x2,
-            )
-        }
-
-        val prev240 = Bitmap.createScaledBitmap(aiBitmap, 240, 240, true)
-        val syntheticLayers = if (alreadyTransparentForeground) {
-            val fg432 = Bitmap.createBitmap(SIZE_432, SIZE_432, Bitmap.Config.ARGB_8888)
-            val s300 = Bitmap.createScaledBitmap(aiBitmap, 300, 300, true)
-            Canvas(fg432).drawBitmap(s300, 66f, 66f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-            if (s300 !== aiBitmap) s300.recycle()
-            RawIconLayers(fg432 = fg432, bg432 = null, full432 = fg432, legacy432 = null, preview240 = prev240, isAdaptive = true)
-        } else {
-            val leg432 = Bitmap.createScaledBitmap(aiBitmap, SIZE_432, SIZE_432, true)
-            RawIconLayers(fg432 = null, bg432 = null, full432 = null, legacy432 = leg432, preview240 = prev240, isAdaptive = false)
-        }
-
-        if (targetMode == IconTargetMode.DARK && alreadyTransparentForeground) {
-            val fg342 = Bitmap.createScaledBitmap(aiBitmap, VP, VP, true)
-            val bleed = detectCloudForegroundBleed(fg342)
-            val mult = (config.darkSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
-            val base704 = if (bleed.hasAny) {
-                placeBleedMaster(
-                    src342 = fg342,
-                    masterSize = MASTER_SIZE,
-                    scaleMultiplier = mult,
-                    isFullBleed = false,
-                    leftBleed = bleed.leftBleed,
-                    bottomBleed = bleed.bottomBleed,
-                    topBleed = bleed.topBleed,
-                    rightBleed = bleed.rightBleed,
-                )
-            } else {
-                placeCenteredOpticalMaster(fg342, MASTER_SIZE, config.darkSafeRatio)
-            }
-            val fg240 = scaleLanczos2Premultiplied(base704, 240, 240, clampEdge = true)
-            val master704 = multiRatioSlots?.fg2x2?.takeIf { !it.isRecycled }?.let { s22 ->
-                base704.recycle()
-                renderCloudSlotForeground(s22, MASTER_SIZE, MASTER_SIZE, mult)
-            } ?: base704
-            val nsd = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888).also {
-                Canvas(it).apply {
-                    drawColor(config.darkBgColor)
-                    drawBitmap(fg240, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                    val filterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    return effectiveBase.copy(
+                        artPreview240 = compositeFgOverBg(recBg240, recFg240, filterPaint),
+                        recFg240 = recFg240,
+                        recFg1x2 = recFg1x2,
+                        recFg2x1 = recFg2x1,
+                        recFg2x2 = recFg2x2,
+                        recBg240 = recBg240,
+                        recBg1x2 = recBg1x2,
+                        recBg2x1 = recBg2x1,
+                        recBg2x2 = recBg2x2,
+                    )
+                } finally {
+                    if (safeArtBg !== artBgBitmap) safeArtBg.recycle()
                 }
             }
-            val darkPack = renderOfficialDarkComposite240(fg240)
-            val n1x2 = multiRatioSlots?.fg1x2?.takeIf { !it.isRecycled }?.let { s12 ->
-                renderCloudSlotForeground(s12, 240, 820, mult)
-            } ?: buildColorCapsule(
-                fg342 = fg342,
-                canvasW = 240,
-                canvasH = 820,
-                bottomBleed = bleed.bottomBleed,
-                isFullBleedIllustration = false,
-                scaleMultiplier = mult,
-                leftBleed = bleed.leftBleed,
-                topBleed = bleed.topBleed,
-                horizSpanBleed = bleed.horizSpanBleed,
-                rightBleed = bleed.rightBleed,
-            )
-            val n2x1 = multiRatioSlots?.fg2x1?.takeIf { !it.isRecycled }?.let { s21 ->
-                renderCloudSlotForeground(s21, 820, 240, mult)
-            } ?: buildColorCapsule(
-                fg342 = fg342,
-                canvasW = 820,
-                canvasH = 240,
-                bottomBleed = bleed.bottomBleed,
-                isFullBleedIllustration = false,
-                scaleMultiplier = mult,
-                leftBleed = bleed.leftBleed,
-                topBleed = bleed.topBleed,
-                horizSpanBleed = bleed.horizSpanBleed,
-                rightBleed = bleed.rightBleed,
-            )
-            if (fg342 !== aiBitmap) fg342.recycle()
-            syntheticLayers.fg432?.recycle()
-            if (prev240 !== aiBitmap) prev240.recycle()
-            return effectiveBase.copy(
-                nsd240 = nsd,
-                darkPack240 = darkPack,
-                recNight240 = fg240,
-                recNight1x2 = n1x2,
-                recNight2x1 = n2x1,
-                recNight2x2 = master704,
-            )
-        }
+            if (targetMode == IconTargetMode.MONET && alreadyTransparentForeground) {
+                val s342 = Bitmap.createScaledBitmap(safeAiBitmap, VP, VP, true)
+                val bleed = detectCloudForegroundBleed(s342)
+                val px = IntArray(VP_N)
+                s342.getPixels(px, 0, VP, 0, 0, VP, VP)
+                if (s342 !== safeAiBitmap) s342.recycle()
+                val alpha342 = FloatArray(VP_N) { ((px[it] ushr 24) and 0xFF).toFloat() }
+                val mono432 = embed342Into432WithBleed(alpha342, bleed)
+                val monoScale = (config.monetSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
+                val m240 = renderMonochromeTile(
+                    monoAlpha432 = mono432,
+                    bottomBleed = bleed.bottomBleed,
+                    glyphScale = monoScale,
+                    canvasW = 240,
+                    canvasH = 240,
+                    targetBox = 116f,
+                    maxBox = 152f,
+                    leftBleed = bleed.leftBleed,
+                    topBleed = bleed.topBleed,
+                    rightBleed = bleed.rightBleed,
+                )
+                val mVp190 = Bitmap.createBitmap(m240, 25, 25, 190, 190)
+                val m1x2 = multiRatioSlots?.fg1x2?.takeIf { !it.isRecycled }?.let { s12 ->
+                    renderCloudSlotForeground(s12, 240, 820, monoScale, monochromeOnly = true)
+                } ?: renderMonochromeTile(
+                    monoAlpha432 = mono432,
+                    bottomBleed = bleed.bottomBleed,
+                    glyphScale = monoScale,
+                    canvasW = 240,
+                    canvasH = 820,
+                    targetBox = 162f,
+                    maxBox = 200f,
+                    leftBleed = bleed.leftBleed,
+                    topBleed = bleed.topBleed,
+                    rightBleed = bleed.rightBleed,
+                )
+                val m2x1 = multiRatioSlots?.fg2x1?.takeIf { !it.isRecycled }?.let { s21 ->
+                    renderCloudSlotForeground(s21, 820, 240, monoScale, monochromeOnly = true)
+                } ?: renderMonochromeTile(
+                    monoAlpha432 = mono432,
+                    bottomBleed = bleed.bottomBleed,
+                    glyphScale = monoScale,
+                    canvasW = 820,
+                    canvasH = 240,
+                    targetBox = 162f,
+                    maxBox = 200f,
+                    leftBleed = bleed.leftBleed,
+                    topBleed = bleed.topBleed,
+                    rightBleed = bleed.rightBleed,
+                )
+                val m2x2 = multiRatioSlots?.fg2x2?.takeIf { !it.isRecycled }?.let { s22 ->
+                    renderCloudSlotForeground(s22, 704, 704, monoScale, monochromeOnly = true)
+                } ?: renderMonochromeTile(
+                    monoAlpha432 = mono432,
+                    bottomBleed = bleed.bottomBleed,
+                    glyphScale = monoScale,
+                    canvasW = 704,
+                    canvasH = 704,
+                    targetBox = 338f,
+                    maxBox = 424f,
+                    leftBleed = bleed.leftBleed,
+                    topBleed = bleed.topBleed,
+                    rightBleed = bleed.rightBleed,
+                )
+                return effectiveBase.copy(
+                    monochrome240 = m240,
+                    monoViewport190 = mVp190,
+                    monochrome1x2 = m1x2,
+                    monochrome2x1 = m2x1,
+                    monochrome2x2 = m2x2,
+                )
+            }
+            if (targetMode == IconTargetMode.DARK && alreadyTransparentForeground) {
+                val fg342 = Bitmap.createScaledBitmap(safeAiBitmap, VP, VP, true)
+                val bleed = detectCloudForegroundBleed(fg342)
+                val mult = (config.darkSafeRatio / 0.72f).coerceIn(0.60f, 1.55f)
+                val base704 = if (bleed.hasAny) {
+                    placeBleedMaster(
+                        src342 = fg342,
+                        masterSize = MASTER_SIZE,
+                        scaleMultiplier = mult,
+                        isFullBleed = false,
+                        leftBleed = bleed.leftBleed,
+                        bottomBleed = bleed.bottomBleed,
+                        topBleed = bleed.topBleed,
+                        rightBleed = bleed.rightBleed,
+                    )
+                } else {
+                    placeCenteredOpticalMaster(fg342, MASTER_SIZE, config.darkSafeRatio)
+                }
+                val fg240 = scaleLanczos2Premultiplied(base704, 240, 240, clampEdge = true)
+                val master704 = multiRatioSlots?.fg2x2?.takeIf { !it.isRecycled }?.let { s22 ->
+                    base704.recycle()
+                    renderCloudSlotForeground(s22, MASTER_SIZE, MASTER_SIZE, mult)
+                } ?: base704
+                val nsd = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888).also {
+                    Canvas(it).apply {
+                        drawColor(config.darkBgColor)
+                        drawBitmap(fg240, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                    }
+                }
+                val darkPack = renderOfficialDarkComposite240(fg240)
+                val n1x2 = multiRatioSlots?.fg1x2?.takeIf { !it.isRecycled }?.let { s12 ->
+                    renderCloudSlotForeground(s12, 240, 820, mult)
+                } ?: buildColorCapsule(
+                    fg342 = fg342,
+                    canvasW = 240,
+                    canvasH = 820,
+                    bottomBleed = bleed.bottomBleed,
+                    isFullBleedIllustration = false,
+                    scaleMultiplier = mult,
+                    leftBleed = bleed.leftBleed,
+                    topBleed = bleed.topBleed,
+                    horizSpanBleed = bleed.horizSpanBleed,
+                    rightBleed = bleed.rightBleed,
+                )
+                val n2x1 = multiRatioSlots?.fg2x1?.takeIf { !it.isRecycled }?.let { s21 ->
+                    renderCloudSlotForeground(s21, 820, 240, mult)
+                } ?: buildColorCapsule(
+                    fg342 = fg342,
+                    canvasW = 820,
+                    canvasH = 240,
+                    bottomBleed = bleed.bottomBleed,
+                    isFullBleedIllustration = false,
+                    scaleMultiplier = mult,
+                    leftBleed = bleed.leftBleed,
+                    topBleed = bleed.topBleed,
+                    horizSpanBleed = bleed.horizSpanBleed,
+                    rightBleed = bleed.rightBleed,
+                )
+                if (fg342 !== safeAiBitmap) fg342.recycle()
+                return effectiveBase.copy(
+                    nsd240 = nsd,
+                    darkPack240 = darkPack,
+                    recNight240 = fg240,
+                    recNight1x2 = n1x2,
+                    recNight2x1 = n2x1,
+                    recNight2x2 = master704,
+                )
+            }
 
-        val prep = prepareLayers(syntheticLayers)
-        return try {
-            recomposeSingleMode(prep, effectiveBase, targetMode, config)
+            val prev240 = Bitmap.createScaledBitmap(safeAiBitmap, 240, 240, true)
+            val syntheticLayers = if (alreadyTransparentForeground) {
+                val fg432 = Bitmap.createBitmap(SIZE_432, SIZE_432, Bitmap.Config.ARGB_8888)
+                val s300 = Bitmap.createScaledBitmap(safeAiBitmap, 300, 300, true)
+                Canvas(fg432).drawBitmap(s300, 66f, 66f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                if (s300 !== safeAiBitmap) s300.recycle()
+                RawIconLayers(fg432 = fg432, bg432 = null, full432 = fg432, legacy432 = null, preview240 = prev240, isAdaptive = true)
+            } else {
+                val leg432 = Bitmap.createScaledBitmap(safeAiBitmap, SIZE_432, SIZE_432, true)
+                RawIconLayers(fg432 = null, bg432 = null, full432 = null, legacy432 = leg432, preview240 = prev240, isAdaptive = false)
+            }
+
+            val prep = prepareLayers(syntheticLayers)
+            return try {
+                recomposeSingleMode(prep, effectiveBase, targetMode, config)
+            } finally {
+                prep.recycle(includePlates = targetMode != IconTargetMode.ART_PLUS)
+                syntheticLayers.fg432?.recycle()
+                syntheticLayers.legacy432?.let { if (it !== safeAiBitmap) it.recycle() }
+                if (prev240 !== safeAiBitmap) prev240.recycle()
+            }
         } finally {
-            prep.recycle(includePlates = targetMode != IconTargetMode.ART_PLUS)
-            syntheticLayers.fg432?.recycle()
-            syntheticLayers.legacy432?.let { if (it !== aiBitmap) it.recycle() }
-            if (prev240 !== aiBitmap) prev240.recycle()
+            if (ownsSafeAi) safeAiBitmap.recycle()
         }
     }
 
@@ -1914,7 +2149,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
                         val winY0 = if (fgMaxY >= 385) (387 - winSz).coerceIn(0, SIZE_432 - winSz) else ((SIZE_432 - winSz) / 2)
                         val vpEar = Bitmap.createBitmap(fg432, winX0, winY0, winSz, winSz)
                         val s342 = scaleLanczos2Premultiplied(vpEar, VP, VP, clampEdge = true)
-                        if (s342 !== vpEar) vpEar.recycle()
+                        if (s342 !== vpEar && vpEar !== fg432) vpEar.recycle()
                         s342
                     }
                     else -> Bitmap.createBitmap(fg432, 45, 45, VP, VP)
@@ -2047,7 +2282,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
                         val y1Card = (cMaxY + 1 - botShadowTrim).coerceAtLeast(y0Card + 32)
                         val vpCard = Bitmap.createBitmap(fg432, x0Card, y0Card, x1Card - x0Card, y1Card - y0Card)
                         val norm342 = scaleLanczos2Premultiplied(vpCard, VP, VP, clampEdge = true)
-                        if (norm342 !== vpCard) vpCard.recycle()
+                        if (norm342 !== vpCard && vpCard !== fg432) vpCard.recycle()
                         val normPx = IntArray(VP_N)
                         norm342.getPixels(normPx, 0, VP, 0, 0, VP, VP)
                         val validCard = BooleanArray(VP_N) { ((normPx[it] ushr 24) and 0xFF) > 128 }
@@ -9414,7 +9649,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         val left = masterSize * 0.5f - anchor.cxInFull * sc
         val top = masterSize * 0.5f - anchor.cyInFull * sc
         drawLanczos2Premultiplied(cropped, out, left, top, fW, fH, clampEdge = false)
-        cropped.recycle()
+        if (cropped !== srcRgba) cropped.recycle()
         return out
     }
 
@@ -9482,7 +9717,10 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         val cw = fullMaxX - fullMinX + 1; val ch = fullMaxY - fullMinY + 1
         val coreW = coreMaxX - coreMinX + 1; val coreH = coreMaxY - coreMinY + 1
         val cropped = Bitmap.createBitmap(workFg, fullMinX, fullMinY, cw, ch)
-        if (workFg !== fg342) workFg.recycle()
+        if (workFg !== fg342 && workFg !== cropped) workFg.recycle()
+        fun recycleCropped() {
+            if (cropped !== fg342) cropped.recycle()
+        }
 
         if (effLeftBleed && !effBottomBleed) {
             if (canvasW <= canvasH) {
@@ -9492,7 +9730,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
                 val nh = max(1f, ch * sc)
                 val top = (canvasH - nh) * 0.5f
                 drawLanczos2Premultiplied(cropped, out, 0f, top, nw, nh, clampEdge = true)
-                cropped.recycle()
+                recycleCropped()
                 return out
             } else {
                 // 2x1 horizontal capsule (820x240): only extrapolate single thin piston shafts (#36 Steam);
@@ -9511,7 +9749,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
                     val left = (canvasW * 0.5f - nw * 0.56f).roundToInt().toFloat()
                     val top = (canvasH - nh) * 0.5f
                     drawLanczos2Premultiplied(cropped, out, left, top, nw, nh, clampEdge = false)
-                    cropped.recycle()
+                    recycleCropped()
                     extendLeftBleedShaftRay(out, left.roundToInt())
                 } else {
                     var sc = (204f * scaleMultiplier).coerceIn(152f, 228f) / ch.toFloat()
@@ -9521,7 +9759,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
                     val left = if (canvasW == 820 && canvasH == 240) 142f else 0f
                     val top = (canvasH - nh) * 0.5f
                     drawLanczos2Premultiplied(cropped, out, left, top, nw, nh, clampEdge = true)
-                    cropped.recycle()
+                    recycleCropped()
                     if (left > 0f) {
                         val spx = IntArray(canvasW * canvasH)
                         out.getPixels(spx, 0, canvasW, 0, 0, canvasW, canvasH)
@@ -9543,7 +9781,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
                 val sc = nw / cw.toFloat()
                 val nh = max(1f, ch * sc)
                 drawLanczos2Premultiplied(cropped, out, canvasW - nw, (canvasH - nh) * 0.5f, nw, nh, clampEdge = true)
-                cropped.recycle()
+                recycleCropped()
                 return out
             } else {
                 var sc = (188f * scaleMultiplier).coerceIn(140f, 224f) / ch.toFloat()
@@ -9552,7 +9790,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
                 val rightEdge = if (canvasW == 820 && canvasH == 240) 678f else canvasW.toFloat()
                 val left = rightEdge - nw
                 drawLanczos2Premultiplied(cropped, out, left, (canvasH - nh) * 0.5f, nw, nh, clampEdge = true)
-                cropped.recycle()
+                recycleCropped()
                 if (rightEdge < canvasW) {
                     val spx = IntArray(canvasW * canvasH)
                     out.getPixels(spx, 0, canvasW, 0, 0, canvasW, canvasH)
@@ -9578,7 +9816,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             val left = (canvasW - nw) / 2f
             val topOff = if (isVertPill) 142f else 0f
             drawLanczos2Premultiplied(cropped, out, left, topOff, nw, nh, clampEdge = true)
-            cropped.recycle()
+            recycleCropped()
             if (topOff > 0f) {
                 val spx = IntArray(canvasW * canvasH)
                 out.getPixels(spx, 0, canvasW, 0, 0, canvasW, canvasH)
@@ -9593,7 +9831,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             var topBorderHits = 0
             for (x in fullMinX..fullMaxX) if (((px[2 * w + x] ushr 24) and 0xFF) >= 160) topBorderHits++
             if (topBorderHits > cw * 0.45f) {
-                cropped.recycle()
+                recycleCropped()
                 val badge240 = maskRoundedSquircle(scaleLanczos2Premultiplied(fg342, 240, 240, clampEdge = true), 240)
                 val sz = (172f * scaleMultiplier).coerceIn(132f, 212f)
                 val left = (canvasW - sz) / 2f; val top = (canvasH - sz) / 2f
@@ -9608,7 +9846,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             val isWingCloud = fullWidthBottomSpan && !isBookSpan && isWingAndCloudBottomSpan(px, w, h)
             val isHorizonScene = fullWidthBottomSpan && !isBookSpan && !isWingCloud && isContinuousBottomHorizonSpan(px, w, h)
             if (canvasW > canvasH && (isBookSpan || isWingCloud || isHorizonScene)) {
-                cropped.recycle()
+                recycleCropped()
                 val sz = canvasH.toFloat()
                 val cxLeft = ((canvasW - canvasH) / 2).toFloat()
                 drawLanczos2Premultiplied(fg342, out, cxLeft, 0f, sz, sz, clampEdge = true)
@@ -9642,7 +9880,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             }
             val top = botAnchor - nh
             drawLanczos2Premultiplied(cropped, out, left, top, nw, nh, clampEdge = isLeftCornerBleed || isRightCornerBleed)
-            cropped.recycle()
+            recycleCropped()
             if (botAnchor < canvasH) {
                 val spx = IntArray(canvasW * canvasH)
                 out.getPixels(spx, 0, canvasW, 0, 0, canvasW, canvasH)
@@ -9668,7 +9906,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         val left = canvasW * 0.5f - anchorCap.cxInFull * sc
         val top = canvasH * 0.5f - anchorCap.cyInFull * sc
         drawLanczos2Premultiplied(cropped, out, left, top, nw, nh, clampEdge = false)
-        cropped.recycle()
+        recycleCropped()
         return out
     }
 
@@ -10113,7 +10351,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         val scale = min(desiredMax / anchorMono.effCoreSpan, min((canvasW * 0.5f - marginM) / maxHalfMW, (canvasH * 0.5f - marginM) / maxHalfMH))
 
         val srcSub = Bitmap.createBitmap(alphaBmp432, fullMinX, fullMinY, cw, ch)
-        alphaBmp432.recycle()
+        if (srcSub !== alphaBmp432) alphaBmp432.recycle()
         val dstW = cw * scale
         val dstH = ch * scale
         val pxLeft = canvasW * 0.5f - anchorMono.cxInFull * scale
@@ -10146,13 +10384,16 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         if (maxX < minX) return out
         val cw = maxX - minX + 1; val ch = maxY - minY + 1
         val cropped = Bitmap.createBitmap(bmp432, 0, minY, maxX + 1, ch)
+        fun recycleLeftCropped() {
+            if (cropped !== bmp432) cropped.recycle()
+        }
         val effCw = maxX + 1
         if (canvasW == 704 && canvasH == 704) {
             val nw = (530f * glyphScale.coerceIn(0.75f, 1.25f)).coerceIn(380f, 620f)
             val sc = nw / effCw.toFloat()
             val nh = max(1f, ch * sc)
             drawLanczos2Premultiplied(cropped, out, 0f, (canvasH - nh) * 0.5f, nw, nh, clampEdge = true)
-            cropped.recycle()
+            recycleLeftCropped()
             return out
         }
         if (canvasW <= canvasH) {
@@ -10161,7 +10402,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             val sc = nw / effCw.toFloat()
             val nh = max(1f, ch * sc)
             drawLanczos2Premultiplied(cropped, out, 0f, (canvasH - nh) * 0.5f, nw, nh, clampEdge = true)
-            cropped.recycle()
+            recycleLeftCropped()
             return out
         }
         // 2x1 horizontal capsule (820x240): only extrapolate thin piston shafts (#36 Steam); dock tall left-bleed logos (#05 斑马AI学) flush to x=0!
@@ -10179,18 +10420,18 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
             val left = (canvasW * 0.5f - nw * 0.56f).roundToInt().toFloat()
             val top = (canvasH - nh) * 0.5f
             drawLanczos2Premultiplied(cropped, out, left, top, nw, nh, clampEdge = false)
-            cropped.recycle()
+            recycleLeftCropped()
             extendLeftBleedShaftRay(out, left.roundToInt())
         } else {
             val innerLeftX = minX.coerceIn(0, 52)
             val tightCrop = Bitmap.createBitmap(bmp432, innerLeftX, minY, max(1, maxX - innerLeftX + 1), ch)
-            cropped.recycle()
+            if (cropped !== bmp432 && cropped !== tightCrop) cropped.recycle()
             var sc = (204f * glyphScale.coerceIn(0.75f, 1.25f)).coerceIn(152f, 228f) / ch.toFloat()
             if (tightCrop.width * sc > 224f) sc = 224f / tightCrop.width.toFloat()
             val nw = max(1f, tightCrop.width * sc); val nh = max(1f, ch * sc)
             val leftM = if (canvasW == 820 && canvasH == 240) 142f else 0f
             drawLanczos2Premultiplied(tightCrop, out, leftM, (canvasH - nh) * 0.5f, nw, nh, clampEdge = true)
-            tightCrop.recycle()
+            if (tightCrop !== bmp432) tightCrop.recycle()
             if (leftM > 0f) {
                 val spx = IntArray(canvasW * canvasH)
                 out.getPixels(spx, 0, canvasW, 0, 0, canvasW, canvasH)
@@ -10263,7 +10504,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
                 out.setPixels(spx, 0, canvasW, 0, 0, canvasW, canvasH)
             }
         }
-        cropped.recycle()
+        if (cropped !== bmp432) cropped.recycle()
         return out
     }
 
@@ -10364,13 +10605,13 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         val nh = max(1, (ch * sc).roundToInt())
         val cropped = Bitmap.createBitmap(bmp432, cropStartX, minY, effCw, ch)
         val scaled = Bitmap.createScaledBitmap(cropped, nw, nh, true)
-        if (scaled !== cropped) cropped.recycle()
+        if (scaled !== cropped && cropped !== bmp432) cropped.recycle()
         val touchBottom = maxY >= SIZE_432 - 52
         val botAnchorM = if (canvasW == 240 && canvasH == 820) 678 else canvasH
         val topY = if (touchBottom) (botAnchorM - nh).toFloat() else ((canvasH - nh) / 2).toFloat()
         val leftX = if (isLeftAndBottom432) (if (canvasW == 820 && canvasH == 240) 142f else 0f) else ((canvasW - nw) / 2).toFloat()
         Canvas(out).drawBitmap(scaled, leftX, topY, Paint(Paint.FILTER_BITMAP_FLAG))
-        scaled.recycle()
+        if (scaled !== bmp432) scaled.recycle()
         if (touchBottom && botAnchorM < canvasH) {
             val spx = IntArray(canvasW * canvasH)
             out.getPixels(spx, 0, canvasW, 0, 0, canvasW, canvasH)
@@ -10468,7 +10709,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         val cropped = Bitmap.createBitmap(bmp432, minX, minY, cw, ch)
         val topOffM = if (isVertPillM) 142f else 0f
         drawLanczos2Premultiplied(cropped, out, (canvasW - nw) * 0.5f, topOffM, nw, nh, clampEdge = true)
-        cropped.recycle()
+        if (cropped !== bmp432) cropped.recycle()
         if (topOffM > 0f) {
             val spx = IntArray(canvasW * canvasH)
             out.getPixels(spx, 0, canvasW, 0, 0, canvasW, canvasH)
@@ -12946,7 +13187,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         val bmCrop = Bitmap.createBitmap(fg342, 0, 0, VP, bmCutH)
         val dwBm = VP * sc; val dhBm = bmCutH * sc
         drawLanczos2Premultiplied(bmCrop, out, (canvasW - dwBm) * 0.5f, 0f, dwBm, dhBm, clampEdge = true)
-        bmCrop.recycle()
+        if (bmCrop !== fg342) bmCrop.recycle()
 
         // 2. Analytically evaluate smooth circular dome + scaled seed holes anchored at bottom y=canvasH!
         val srcPx = IntArray(VP_N)
@@ -13021,7 +13262,7 @@ class UnifiedIconComposer(private val segmenter: OnnxSalientSegmenter) {
         val bmCrop = Bitmap.createBitmap(fg342, 0, 0, VP, bmCutH)
         val dwBm = VP * sc; val dhBm = bmCutH * sc
         drawLanczos2Premultiplied(bmCrop, out, vpOff, vpOff, dwBm, dhBm, clampEdge = true)
-        bmCrop.recycle()
+        if (bmCrop !== fg342) bmCrop.recycle()
 
         val srcPx = IntArray(VP_N)
         fg342.getPixels(srcPx, 0, VP, 0, 0, VP, VP)

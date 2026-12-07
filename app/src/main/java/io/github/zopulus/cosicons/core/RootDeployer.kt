@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.res.Configuration
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
@@ -82,6 +81,9 @@ data class StagedPkgMeta(
     val darkTintWhite: Boolean? = null,
     val artRatio: Float? = null,
     val monetRatio: Float? = null,
+    val darkCustomArtwork: Boolean = false,
+    val artCustomArtwork: Boolean = false,
+    val monetCustomArtwork: Boolean = false,
 ) {
     fun ratioFor(mode: IconTargetMode): Float? = when (mode) {
         IconTargetMode.DARK -> darkRatio
@@ -253,14 +255,20 @@ object RootDeployer {
             name.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '-' }
 
     internal fun isUserIconPackage(pkg: String, selfPkg: String): Boolean =
-        isSafeUxDirName(pkg) && !isCosIconsSelfPackage(pkg, selfPkg)
+        isSafeUxDirName(pkg) && pkg != "com.android.launcher" && !isCosIconsSelfPackage(pkg, selfPkg)
 
     internal fun isSafeActivityPrefix(name: String): Boolean =
         name.isNotEmpty() && name.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '$' }
 
+    @Volatile
+    private var cachedRomPresetDirs: Map<String, File>? = null
+
     private fun scanRomPresetUxDirs(): Map<String, File> {
+        cachedRomPresetDirs?.let { return it }
         val result = LinkedHashMap<String, File>()
         val roots = listOf(
+            File("/system/media/theme/uxicons/hdpi"),
+            File("/product/media/theme/uxicons/hdpi"),
             File("/my_stock/media/theme/uxicons/hdpi"),
             File("/my_product/media/theme/uxicons/hdpi"),
         )
@@ -272,7 +280,89 @@ object RootDeployer {
                 }
             }
         }
+        cachedRomPresetDirs = result
         return result
+    }
+
+    internal fun findRomPresetUxDir(pkg: String): File? = scanRomPresetUxDirs()[pkg]
+
+    /**
+     * Discovers ColorOS official icon modes (`officialDark`, `officialArtPlus`, `officialMono`)
+     * with **zero `su` / Root calls** by inspecting world-readable ROM preset folders
+     * (`/my_product/media/theme/uxicons/hdpi` & `/my_stock/media/theme/uxicons/hdpi`),
+     * local pre-overwrite backups, and any previously cached `official_ux_modes_v1.tsv`.
+     */
+    fun scanOfficialModesWithoutRoot(context: Context): UxExistingState {
+        val selfPkg = context.packageName
+        val romPresets = scanRomPresetUxDirs()
+        val modesCache = loadOfficialModesCache(context)
+        val backupRoot = File(context.filesDir, "original_backups")
+
+        val uxMono = HashSet<String>()
+        val uxDark = HashSet<String>()
+        val uxArt = HashSet<String>()
+        val officialMono = HashSet<String>()
+        val officialDark = HashSet<String>()
+        val officialArt = HashSet<String>()
+
+        for ((pkg, dir) in romPresets) {
+            if (isCosIconsSelfPackage(pkg, selfPkg)) continue
+            val appInfo = runCatching { context.packageManager.getApplicationInfo(pkg, 0) }.getOrNull()
+            val isFirstParty = PureIconScanner.isOppoOfficialApp(pkg, appInfo)
+            dir.listFiles()?.forEach { rf ->
+                if (rf.isFile) {
+                    val fn = rf.name
+                    if (isModeMarkerFile(fn, IconTargetMode.DARK)) {
+                        officialDark.add(pkg)
+                        if (isFirstParty) uxDark.add(pkg)
+                    }
+                    if (isModeMarkerFile(fn, IconTargetMode.ART_PLUS)) {
+                        officialArt.add(pkg)
+                        if (isFirstParty) uxArt.add(pkg)
+                    }
+                    if (isModeMarkerFile(fn, IconTargetMode.MONET)) {
+                        officialMono.add(pkg)
+                        if (isFirstParty) uxMono.add(pkg)
+                    }
+                }
+            }
+        }
+
+        if (backupRoot.isDirectory) {
+            backupRoot.listFiles()?.forEach { pkgBkDir ->
+                val pkg = pkgBkDir.name
+                if (pkgBkDir.isDirectory &&
+                    isSafeUxDirName(pkg) &&
+                    !isCosIconsSelfPackage(pkg, selfPkg) &&
+                    !File(pkgBkDir, ".was_absent").exists()
+                ) {
+                    pkgBkDir.listFiles()?.forEach { bf ->
+                        if (bf.isFile) {
+                            val fn = bf.name
+                            if (isModeMarkerFile(fn, IconTargetMode.DARK)) officialDark.add(pkg)
+                            if (isModeMarkerFile(fn, IconTargetMode.ART_PLUS)) officialArt.add(pkg)
+                            if (isModeMarkerFile(fn, IconTargetMode.MONET)) officialMono.add(pkg)
+                        }
+                    }
+                }
+            }
+        }
+
+        for ((pkg, rawMask) in modesCache) {
+            if (isCosIconsSelfPackage(pkg, selfPkg)) continue
+            if ((rawMask and MODE_BIT_DARK) != 0) officialDark.add(pkg)
+            if ((rawMask and MODE_BIT_ART) != 0) officialArt.add(pkg)
+            if ((rawMask and MODE_BIT_MONET) != 0) officialMono.add(pkg)
+        }
+
+        return UxExistingState(
+            uxMonoPackages = uxMono,
+            uxDarkPackages = uxDark,
+            uxArtPlusPackages = uxArt,
+            officialMonoPackages = officialMono,
+            officialDarkPackages = officialDark,
+            officialArtPlusPackages = officialArt,
+        )
     }
 
     private fun parseUxMorphHostFromPrefsXml(xmlFile: File): String? {
@@ -492,7 +582,7 @@ object RootDeployer {
     }
 
     private const val OFFICIAL_MODES_CACHE_FILE = "official_ux_modes_v1.tsv"
-    private const val SELF_UX_SYNC_MARKER = ".self_ux_dark_v3"
+    private const val SELF_UX_SYNC_MARKER = ".self_ux_dark_v4"
     private const val LEGACY_SELF_PKG = "io.github.zopulus.colorosmonet"
     private const val MODE_BIT_DARK = 1
     private const val MODE_BIT_ART = 2
@@ -553,12 +643,12 @@ object RootDeployer {
     fun ensureSelfUxIcons(context: Context) {
         val selfPkg = context.packageName
         val expectedStamp = runCatching {
-            "3_${context.packageManager.getPackageInfo(selfPkg, 0).longVersionCode}"
-        }.getOrDefault("3")
+            "4_${context.packageManager.getPackageInfo(selfPkg, 0).longVersionCode}"
+        }.getOrDefault("4")
         val uxRoot = detectUxRoot()
         val marker = File(context.filesDir, SELF_UX_SYNC_MARKER)
         if (marker.isFile && runCatching { marker.readText(Charsets.UTF_8).trim() }.getOrNull() == expectedStamp) {
-            val check = execSu("if [ -f \"$uxRoot/$selfPkg/rec_night.png\" ] && [ ! -f \"$uxRoot/$selfPkg/monochrome.png\" ]; then echo OK; fi")
+            val check = execSu("if [ -f \"$uxRoot/$selfPkg/rec_night.png\" ] && [ -f \"$uxRoot/$selfPkg/nsd.png\" ] && [ ! -f \"$uxRoot/$selfPkg/monochrome.png\" ]; then echo OK; fi")
             if (check.code == 0 && check.stdout.contains("OK")) return
         }
         runCatching {
@@ -573,13 +663,16 @@ object RootDeployer {
             val nightFg = nightCtx.getDrawable(R.drawable.ic_launcher_foreground) ?: return
 
             // ColorOS visible viewport inside 240x240 adaptive drawable is [25..215] (190x190 -> inset = 25/190).
-            fun writeNightTile(canvasW: Int, canvasH: Int, faceSize: Int, outFile: File) {
+            fun writeNightTile(canvasW: Int, canvasH: Int, faceSize: Int, outFile: File, bgColor: Int? = null) {
                 val bmp = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
                 val inset = Math.round(faceSize * (25f / 190f))
                 val left = (canvasW - faceSize) / 2 - inset
                 val top = (canvasH - faceSize) / 2 - inset
                 val span = faceSize + inset * 2
                 val c = Canvas(bmp)
+                if (bgColor != null) {
+                    c.drawColor(bgColor)
+                }
                 nightFg.mutate().apply {
                     setBounds(left, top, left + span, top + span)
                     draw(c)
@@ -590,6 +683,7 @@ object RootDeployer {
                 bmp.recycle()
             }
 
+            writeNightTile(240, 240, 240, File(stageDir, "nsd.png"), bgColor = 0xFF0F0F0F.toInt())
             writeNightTile(240, 240, 240, File(stageDir, "rec_night.png"))
             writeNightTile(704, 704, 704, File(stageDir, "rec_night_2x2.png"))
             writeNightTile(240, 820, 240, File(stageDir, "rec_night_1x2.png"))
@@ -612,9 +706,7 @@ object RootDeployer {
                 restorecon -RF "$uxRoot/$selfPkg" 2>/dev/null || restorecon -R "$uxRoot/$selfPkg" 2>/dev/null || true
                 if [ "${'$'}had_mono" = "1" ]; then
                   am force-stop com.android.launcher 2>/dev/null || true
-                  sleep 0.2
-                  rm -f /data/user_de/0/com.android.launcher/databases/app_icons.db* 2>/dev/null || true
-                  rm -f /data/data/com.android.launcher/databases/app_icons.db* 2>/dev/null || true
+                  rm -f /data/user_de/0/com.android.launcher/databases/app_icons.db* /data/data/com.android.launcher/databases/app_icons.db* 2>/dev/null || true
                   am force-stop com.android.launcher 2>/dev/null || true
                 fi
                 echo SELF_UX_OK
@@ -623,6 +715,7 @@ object RootDeployer {
             stageDir.deleteRecursively()
             if (res.code == 0 && res.stdout.contains("SELF_UX_OK")) {
                 File(context.filesDir, ".self_ux_dark_v2").delete()
+                File(context.filesDir, ".self_ux_dark_v3").delete()
                 marker.writeText(expectedStamp, Charsets.UTF_8)
             }
         }
@@ -793,14 +886,36 @@ object RootDeployer {
             return mask
         }
 
-        val restDark = LinkedHashSet<String>(managed.dark)
-        val restArt = LinkedHashSet<String>(managed.artPlus)
-        val restMonet = LinkedHashSet<String>(managed.monet)
-        val restAll = LinkedHashSet<String>(managed.allPackages)
+        fun isStillManagedOnDisk(pkg: String, mode: IconTargetMode): Boolean {
+            if (!snap.dirUids.containsKey(pkg)) return false
+            val files = snap.filesByPkg[pkg].orEmpty()
+            val modeFiles = files.filter { isModeMarkerFile(it.fileName, mode) }
+            if (modeFiles.isEmpty()) return false
+            if (reg.installedPackages.contains(pkg) &&
+                reg.isOfficialPackage(context, pkg) &&
+                modeFiles.all { f -> reg.isUntouchedOfficialFile(pkg, f.fileName, f.uid, f.size) }
+            ) {
+                return false
+            }
+            return true
+        }
+        val activeManaged = ManagedByMode(
+            dark = managed.dark.filterTo(LinkedHashSet()) { isStillManagedOnDisk(it, IconTargetMode.DARK) },
+            artPlus = managed.artPlus.filterTo(LinkedHashSet()) { isStillManagedOnDisk(it, IconTargetMode.ART_PLUS) },
+            monet = managed.monet.filterTo(LinkedHashSet()) { isStillManagedOnDisk(it, IconTargetMode.MONET) },
+        )
+        if (activeManaged != managed) {
+            saveManagedByMode(context, activeManaged)
+        }
+
+        val restDark = LinkedHashSet<String>(activeManaged.dark)
+        val restArt = LinkedHashSet<String>(activeManaged.artPlus)
+        val restMonet = LinkedHashSet<String>(activeManaged.monet)
+        val restAll = LinkedHashSet<String>(activeManaged.allPackages)
 
         for ((pkg, dirUid) in snap.dirUids) {
             if (isCosIconsSelfPackage(pkg, selfPkg)) continue
-            val isUntouchedUxDesignDir = reg.uxDesignUid != null && dirUid == reg.uxDesignUid && !managed.allPackages.contains(pkg)
+            val isUntouchedUxDesignDir = reg.uxDesignUid != null && dirUid == reg.uxDesignUid && !activeManaged.allPackages.contains(pkg)
             val isInstalledOfficial = reg.installedPackages.contains(pkg) &&
                 (reg.isOfficialPackage(context, pkg) || isUntouchedUxDesignDir)
             val files = snap.filesByPkg[pkg].orEmpty()
@@ -820,20 +935,27 @@ object RootDeployer {
                 if (files.any { isModeMarkerFile(it.fileName, IconTargetMode.ART_PLUS) }) restArt.add(pkg)
                 if (files.any { isModeMarkerFile(it.fileName, IconTargetMode.MONET) }) restMonet.add(pkg)
             } else {
-                var officialMask = 0
-                if (!reg.isFirstPartySystemApp(context, pkg)) {
-                    officialMask = resolveOfficialModesMask(pkg, files)
-                    if ((officialMask and MODE_BIT_DARK) != 0) officialDark.add(pkg)
-                    if ((officialMask and MODE_BIT_ART) != 0) officialArt.add(pkg)
-                    if ((officialMask and MODE_BIT_MONET) != 0) officialMono.add(pkg)
+                val isFirstParty = reg.isFirstPartySystemApp(context, pkg)
+                val officialMask = resolveOfficialModesMask(pkg, files)
+                if ((officialMask and MODE_BIT_DARK) != 0) {
+                    officialDark.add(pkg)
+                    if (isFirstParty) uxDark.add(pkg)
                 }
-                if (reg.isFirstPartySystemApp(context, pkg) && !managed.allPackages.contains(pkg)) {
+                if ((officialMask and MODE_BIT_ART) != 0) {
+                    officialArt.add(pkg)
+                    if (isFirstParty) uxArt.add(pkg)
+                }
+                if ((officialMask and MODE_BIT_MONET) != 0) {
+                    officialMono.add(pkg)
+                    if (isFirstParty) uxMono.add(pkg)
+                }
+                if (isFirstParty && !activeManaged.allPackages.contains(pkg)) {
                     continue
                 }
                 for (mode in IconTargetMode.entries) {
                     val modeFiles = files.filter { isModeMarkerFile(it.fileName, mode) }
-                    val missingOfficialModeFile = (officialMask and modeBitFor(mode)) != 0 && modeFiles.isEmpty()
-                    val modified = managed.forMode(mode).contains(pkg) ||
+                    val missingOfficialModeFile = !isFirstParty && (officialMask and modeBitFor(mode)) != 0 && modeFiles.isEmpty()
+                    val modified = activeManaged.forMode(mode).contains(pkg) ||
                         missingOfficialModeFile ||
                         modeFiles.any { f -> !reg.isUntouchedOfficialFile(pkg, f.fileName, f.uid, f.size) }
                     if (modified) {
@@ -848,7 +970,9 @@ object RootDeployer {
             }
         }
 
-        // Installed third-party official packages whose /data/oplus/uxicons/<pkg> folder was deleted completely
+        // Installed official packages without a /data/oplus/uxicons/<pkg> directory:
+        // - First-party ROM preset apps naturally reside in /my_product or /my_stock without needing a /data copy
+        // - Third-party official apps whose /data/oplus/uxicons/<pkg> directory was deleted are marked restorable
         val missingOfficialCandidates = HashSet<String>(reg.romPresetDirs.size + reg.iconDbPublished.size).apply {
             addAll(reg.romPresetDirs.keys)
             addAll(reg.iconDbPublished)
@@ -856,23 +980,25 @@ object RootDeployer {
         for (pkg in missingOfficialCandidates) {
             if (!isCosIconsSelfPackage(pkg, selfPkg) &&
                 reg.installedPackages.contains(pkg) &&
-                !snap.dirUids.containsKey(pkg) &&
-                !reg.isFirstPartySystemApp(context, pkg)
+                !snap.dirUids.containsKey(pkg)
             ) {
+                val isFirstParty = reg.isFirstPartySystemApp(context, pkg)
                 val officialMask = resolveOfficialModesMask(pkg, emptyList())
                 if ((officialMask and MODE_BIT_DARK) != 0) {
                     officialDark.add(pkg)
-                    restDark.add(pkg)
+                    if (isFirstParty) uxDark.add(pkg) else restDark.add(pkg)
                 }
                 if ((officialMask and MODE_BIT_ART) != 0) {
                     officialArt.add(pkg)
-                    restArt.add(pkg)
+                    if (isFirstParty) uxArt.add(pkg) else restArt.add(pkg)
                 }
                 if ((officialMask and MODE_BIT_MONET) != 0) {
                     officialMono.add(pkg)
-                    restMonet.add(pkg)
+                    if (isFirstParty) uxMono.add(pkg) else restMonet.add(pkg)
                 }
-                restAll.add(pkg)
+                if (!isFirstParty && officialMask != 0) {
+                    restAll.add(pkg)
+                }
             }
         }
 
@@ -917,15 +1043,22 @@ object RootDeployer {
         writeSetFile(File(context.filesDir, "managed_monet.txt"), m.monet)
     }
 
+    /**
+     * Stops `com.android.launcher` before unlinking `app_icons.db*` (never hot-unlinking live
+     * mmap'd WAL/SHM files under a running Launcher process), with zero sleep gap before `rm -f`
+     * so `SystemUI` (`TouchInteractionService`) cannot reopen `app_icons.db` mid-unlink.
+     */
+    private fun StringBuilder.appendLauncherIconCacheReset(indent: String = "") {
+        append(indent).append("am force-stop com.android.launcher 2>/dev/null || true\n")
+        append(indent).append("rm -f /data/user_de/0/com.android.launcher/databases/app_icons.db* /data/data/com.android.launcher/databases/app_icons.db* 2>/dev/null || true\n")
+        append(indent).append("am force-stop com.android.launcher 2>/dev/null || true\n")
+    }
+
     fun refreshColorOsLauncher(): Boolean {
-        val sh = """
-            am force-stop com.android.launcher 2>/dev/null || true
-            sleep 0.2
-            rm -f /data/user_de/0/com.android.launcher/databases/app_icons.db* 2>/dev/null || true
-            rm -f /data/data/com.android.launcher/databases/app_icons.db* 2>/dev/null || true
-            am force-stop com.android.launcher 2>/dev/null || true
-            echo REFRESH_OK
-        """.trimIndent()
+        val sh = buildString {
+            appendLauncherIconCacheReset()
+            append("echo REFRESH_OK\n")
+        }
         val res = execSu(sh)
         return res.code == 0 && res.stdout.contains("REFRESH_OK")
     }
@@ -1039,11 +1172,7 @@ object RootDeployer {
         if (count == 0) return Result.success(0)
 
         if (refreshLauncher) {
-            sb.append("am force-stop com.android.launcher 2>/dev/null || true\n")
-            sb.append("sleep 0.2\n")
-            sb.append("rm -f /data/user_de/0/com.android.launcher/databases/app_icons.db* 2>/dev/null || true\n")
-            sb.append("rm -f /data/data/com.android.launcher/databases/app_icons.db* 2>/dev/null || true\n")
-            sb.append("am force-stop com.android.launcher 2>/dev/null || true\n")
+            sb.appendLauncherIconCacheReset()
         }
         sb.append("echo DEPLOY_OK\n")
 
@@ -1104,11 +1233,7 @@ object RootDeployer {
             sb.append("fi\n")
         }
         sb.append("if [ \"${'$'}changed\" = \"1\" ]; then\n")
-        sb.append("  am force-stop com.android.launcher 2>/dev/null || true\n")
-        sb.append("  sleep 0.2\n")
-        sb.append("  rm -f /data/user_de/0/com.android.launcher/databases/app_icons.db* 2>/dev/null || true\n")
-        sb.append("  rm -f /data/data/com.android.launcher/databases/app_icons.db* 2>/dev/null || true\n")
-        sb.append("  am force-stop com.android.launcher 2>/dev/null || true\n")
+        sb.appendLauncherIconCacheReset("  ")
         sb.append("fi\n")
         execSu(sb.toString())
     }
@@ -1151,6 +1276,7 @@ object RootDeployer {
      * authoritatively inspected, or `false` if a required Cloud archive could not be fetched offline.
      */
     private fun stageOfficialPackageFiles(
+        context: Context,
         pkg: String,
         reg: OfficialUxRegistry,
         mode: IconTargetMode?,
@@ -1158,9 +1284,27 @@ object RootDeployer {
         backupRoot: File,
         outStageDir: File,
     ): Boolean {
+        val isFirstParty = reg.isFirstPartySystemApp(context, pkg)
+        val cloudEntry = reg.cloudEntries[pkg]
+
+        // First-party system apps without a UxMorph cloud override load their factory defaults
+        // directly from /my_product (/my_stock) ROM presets, live dynamic Calendar/Clock drawables,
+        // or APK resources whenever /data/oplus/uxicons/<pkg> has no override files.
+        if (isFirstParty && cloudEntry == null) {
+            val backup = File(backupRoot, pkg)
+            if (File(backup, ".backed_up").isFile && !File(backup, ".was_absent").isFile) {
+                val saved = backup.listFiles()?.filter {
+                    it.isFile && isSafePngFileName(it.name) && (mode == null || matchesModeFileName(it.name, allowedModeFiles))
+                }.orEmpty()
+                if (saved.isNotEmpty()) {
+                    outStageDir.mkdirs()
+                    for (png in saved) png.copyTo(File(outStageDir, png.name), overwrite = true)
+                }
+            }
+            return true
+        }
 
         // 1. Primary: Official OPPO UXDesign Cloud Archive (MD5-verified)
-        val cloudEntry = reg.cloudEntries[pkg]
         var cloudVerified = false
         if (cloudEntry != null) {
             val url = reg.cdnHost + cloudEntry.path
@@ -1247,7 +1391,12 @@ object RootDeployer {
         context: Context,
         mode: IconTargetMode?,
         refreshLauncher: Boolean = true,
+        packages: Set<String>? = null,
     ): Result<Int> {
+        val selfPkg = context.packageName
+        val filterPkgs: Set<String>? = packages?.filterTo(LinkedHashSet()) { isUserIconPackage(it, selfPkg) }
+        if (filterPkgs != null && filterPkgs.isEmpty()) return Result.success(0)
+
         val uxRoot = detectUxRoot()
         val reg = loadOfficialRegistry(context, forceRefresh = true)
         val snap = scanRawUxSnapshot()
@@ -1266,7 +1415,7 @@ object RootDeployer {
         val nonOfficialToClean = LinkedHashSet<String>()
         val officialToRestore = LinkedHashSet<String>()
 
-        val candidatePkgs = LinkedHashSet<String>(snap.dirUids.size + curManaged.allPackages.size + 32).apply {
+        val rawCandidates = LinkedHashSet<String>(snap.dirUids.size + curManaged.allPackages.size + 32).apply {
             addAll(snap.dirUids.keys)
             if (mode == null) {
                 addAll(curManaged.allPackages)
@@ -1274,8 +1423,12 @@ object RootDeployer {
                 addAll(curManaged.forMode(mode))
             }
         }
+        val candidatePkgs = if (filterPkgs != null) {
+            rawCandidates.filterTo(LinkedHashSet()) { it in filterPkgs }
+        } else {
+            rawCandidates
+        }
 
-        val selfPkg = context.packageName
         val cachedOfficialModes = loadOfficialModesCache(context)
         for (pkg in candidatePkgs) {
             if (!isSafeUxDirName(pkg)) continue
@@ -1295,7 +1448,8 @@ object RootDeployer {
                     nonOfficialToClean.add(pkg)
                 }
             } else {
-                if (reg.isFirstPartySystemApp(context, pkg) && !curManaged.allPackages.contains(pkg)) {
+                val isFirstParty = reg.isFirstPartySystemApp(context, pkg)
+                if (isFirstParty && !curManaged.allPackages.contains(pkg)) {
                     continue
                 }
                 var knownOfficialMask = (cachedOfficialModes[pkg] ?: 0) and MODE_BITS_ALL
@@ -1308,7 +1462,7 @@ object RootDeployer {
                 }
                 val modified = targetModes.any { tm ->
                     val modeFiles = files.filter { isModeMarkerFile(it.fileName, tm) }
-                    val missingOfficialMode = (knownOfficialMask and modeBitFor(tm)) != 0 && modeFiles.isEmpty()
+                    val missingOfficialMode = !isFirstParty && (knownOfficialMask and modeBitFor(tm)) != 0 && modeFiles.isEmpty()
                     curManaged.forMode(tm).contains(pkg) ||
                         missingOfficialMode ||
                         modeFiles.any { f -> !reg.isUntouchedOfficialFile(pkg, f.fileName, f.uid, f.size) }
@@ -1324,6 +1478,7 @@ object RootDeployer {
             addAll(reg.iconDbPublished)
         }
         for (pkg in missingOfficialCandidates) {
+            if (filterPkgs != null && pkg !in filterPkgs) continue
             if (!isCosIconsSelfPackage(pkg, selfPkg) &&
                 reg.installedPackages.contains(pkg) &&
                 !snap.dirUids.containsKey(pkg) &&
@@ -1350,6 +1505,7 @@ object RootDeployer {
                     val tasks = officialToRestore.map { pkg ->
                         Callable {
                             val authOk = stageOfficialPackageFiles(
+                                context = context,
                                 pkg = pkg,
                                 reg = reg,
                                 mode = mode,
@@ -1462,11 +1618,7 @@ object RootDeployer {
             }
 
             if (refreshLauncher) {
-                sb.append("am force-stop com.android.launcher 2>/dev/null || true\n")
-                sb.append("sleep 0.2\n")
-                sb.append("rm -f /data/user_de/0/com.android.launcher/databases/app_icons.db* 2>/dev/null || true\n")
-                sb.append("rm -f /data/data/com.android.launcher/databases/app_icons.db* 2>/dev/null || true\n")
-                sb.append("am force-stop com.android.launcher 2>/dev/null || true\n")
+                sb.appendLauncherIconCacheReset()
             }
             sb.append("echo RESTORE_OK\n")
 
@@ -1710,7 +1862,6 @@ object RootDeployer {
               echo "PKG:${'$'}pkg" >> "${'$'}MODPATH/installed_pkgs.list"
             done
             am force-stop com.android.launcher 2>/dev/null || true
-            sleep 0.2
             rm -f /data/user_de/0/com.android.launcher/databases/app_icons.db* /data/data/com.android.launcher/databases/app_icons.db* 2>/dev/null || true
             am force-stop com.android.launcher 2>/dev/null || true
             ui_print "- Done! ColorOS Launcher icon cache refreshed."
@@ -1739,8 +1890,7 @@ object RootDeployer {
             done
             if [ "${'$'}changed" = "1" ]; then
               am force-stop com.android.launcher 2>/dev/null || true
-              sleep 0.2
-              rm -f /data/user_de/0/com.android.launcher/databases/app_icons.db* 2>/dev/null || true
+              rm -f /data/user_de/0/com.android.launcher/databases/app_icons.db* /data/data/com.android.launcher/databases/app_icons.db* 2>/dev/null || true
               am force-stop com.android.launcher 2>/dev/null || true
             fi
         """.trimIndent() + "\n"
@@ -1766,6 +1916,7 @@ object RootDeployer {
             fi
             am force-stop com.android.launcher 2>/dev/null || true
             rm -f /data/user_de/0/com.android.launcher/databases/app_icons.db* /data/data/com.android.launcher/databases/app_icons.db* 2>/dev/null || true
+            am force-stop com.android.launcher 2>/dev/null || true
         """.trimIndent() + "\n"
 
         ZipOutputStream(FileOutputStream(tmpZip)).use { zos ->
@@ -2244,11 +2395,7 @@ object RootDeployer {
                 if (names.any { it == "monochrome.png" || it.endsWith("_monochrome.png") }) mMonet.add(pkg)
             }
 
-            sb.append("am force-stop com.android.launcher 2>/dev/null || true\n")
-            sb.append("sleep 0.2\n")
-            sb.append("rm -f /data/user_de/0/com.android.launcher/databases/app_icons.db* 2>/dev/null || true\n")
-            sb.append("rm -f /data/data/com.android.launcher/databases/app_icons.db* 2>/dev/null || true\n")
-            sb.append("am force-stop com.android.launcher 2>/dev/null || true\n")
+            sb.appendLauncherIconCacheReset()
             sb.append("echo FOLDER_RESTORE_OK\n")
 
             val res = execSu(sb.toString())
@@ -2288,7 +2435,7 @@ object RootDeployer {
             val pkg = png.nameWithoutExtension
             val dstDir = File(uxStage, pkg).apply { mkdirs() }
             if (File(dstDir, "nsd.png").isFile) return@forEach
-            val raw = BitmapFactory.decodeFile(png.absolutePath) ?: return@forEach
+            val raw = SafeBitmaps.decodeFile(png, maxEdge = 1024) ?: return@forEach
             val bmp240 = if (raw.width == 240 && raw.height == 240) raw else Bitmap.createScaledBitmap(raw, 240, 240, true)
             writePng(bmp240, File(dstDir, "nsd.png"))
             writePng(bmp240, File(dstDir, "rec_night.png"))
@@ -2331,7 +2478,7 @@ object RootDeployer {
             val pkg = png.nameWithoutExtension
             val dstDir = File(uxStage, pkg).apply { mkdirs() }
             if (File(dstDir, "recfg.png").isFile) return@forEach
-            val raw = BitmapFactory.decodeFile(png.absolutePath) ?: return@forEach
+            val raw = SafeBitmaps.decodeFile(png, maxEdge = 1024) ?: return@forEach
             val bmp240 = if (raw.width == 240 && raw.height == 240) raw else Bitmap.createScaledBitmap(raw, 240, 240, true)
             val topC = bmp240.getPixel(120, 8) or (0xFF shl 24)
             val botC = bmp240.getPixel(120, 231) or (0xFF shl 24)
@@ -2365,7 +2512,7 @@ object RootDeployer {
             val pkg = png.nameWithoutExtension
             val dstDir = File(uxStage, pkg).apply { mkdirs() }
             if (File(dstDir, "monochrome.png").isFile) return@forEach
-            val raw = BitmapFactory.decodeFile(png.absolutePath) ?: return@forEach
+            val raw = SafeBitmaps.decodeFile(png, maxEdge = 1024) ?: return@forEach
             val mask240 = CompanionIconPackBuilder.extractMonetAlphaMask240(raw)
             val vp190 = Bitmap.createScaledBitmap(mask240, 190, 190, true)
             Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888).also { m240 ->
@@ -2396,4 +2543,104 @@ object RootDeployer {
             raw.recycle()
         }
     }
+
+    /**
+     * Collects recent system crash stack traces strictly scoped to ColorOS Launcher
+     * (`com.android.launcher`), UXIcons loader (`OplusUXIcon` / `uxicons`), and this app ([selfPkg])
+     * from `logcat -b crash` and `/data/system/dropbox` when Root is granted.
+     * Unrelated third-party app crashes are discarded locally before returning.
+     */
+    fun collectSystemLauncherCrashSummary(selfPkg: String): String = runCatching {
+        val sh = """
+            export PATH=/system/bin:/system_ext/bin:/product/bin:/vendor/bin:${'$'}PATH
+            echo "===SECTION:LOGCAT_CRASH==="
+            /system/bin/logcat -b crash -d -t 800 2>/dev/null || logcat -b crash -d 2>/dev/null || true
+            echo "===SECTION:DROPBOX==="
+            if [ -d /data/system/dropbox ]; then
+              for f in ${'$'}(ls -1t /data/system/dropbox/*crash* /data/system/dropbox/*TOMBSTONE* 2>/dev/null | head -n 18); do
+                [ -f "${'$'}f" ] || continue
+                echo ">>>DROPBOX_FILE:${'$'}f"
+                case "${'$'}f" in
+                  *.gz) (gzip -dc "${'$'}f" 2>/dev/null || toybox gzip -dc "${'$'}f" 2>/dev/null) | head -n 90 ;;
+                  *) head -n 90 "${'$'}f" 2>/dev/null ;;
+                esac
+              done
+            fi
+        """.trimIndent()
+        val res = execSu(sh)
+        if (res.stdout.isBlank()) return@runCatching ""
+
+        val keywords = listOf(
+            "com.android.launcher",
+            "OplusUXIcon",
+            "uxicons",
+            "com.oplus.uxdesign",
+            selfPkg,
+        )
+        fun matchesTarget(text: String): Boolean =
+            keywords.any { kw -> text.contains(kw, ignoreCase = true) }
+
+        val dropboxMarker = "===SECTION:DROPBOX==="
+        val logcatMarker = "===SECTION:LOGCAT_CRASH==="
+        val dropIdx = res.stdout.indexOf(dropboxMarker)
+        val rawLogcat = if (dropIdx >= 0) {
+            res.stdout.substring(0, dropIdx).removePrefix(logcatMarker)
+        } else {
+            res.stdout.removePrefix(logcatMarker)
+        }
+        val rawDropbox = if (dropIdx >= 0) {
+            res.stdout.substring(dropIdx + dropboxMarker.length)
+        } else {
+            ""
+        }
+
+        val logcatBlocks = ArrayList<String>()
+        val curBlock = StringBuilder()
+        for (line in rawLogcat.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("--------- beginning of")) continue
+            if ((trimmed.contains("FATAL EXCEPTION") || trimmed.contains("*** *** ***")) && curBlock.isNotEmpty()) {
+                val blockStr = curBlock.toString()
+                if (matchesTarget(blockStr)) logcatBlocks.add(blockStr.trimEnd())
+                curBlock.setLength(0)
+            }
+            curBlock.appendLine(line)
+        }
+        if (curBlock.isNotEmpty()) {
+            val blockStr = curBlock.toString()
+            if (matchesTarget(blockStr)) logcatBlocks.add(blockStr.trimEnd())
+        }
+
+        val dropboxBlocks = ArrayList<String>()
+        if (rawDropbox.isNotBlank()) {
+            for (chunk in rawDropbox.split(">>>DROPBOX_FILE:")) {
+                val clean = chunk.trim()
+                if (clean.isEmpty()) continue
+                if (matchesTarget(clean)) {
+                    val capped = clean.lineSequence().take(75).joinToString("\n")
+                    dropboxBlocks.add(">>> /data/system/dropbox/${capped.substringAfter("/data/system/dropbox/")}")
+                }
+            }
+        }
+
+        val keptLogcat = logcatBlocks.takeLast(4).map { blk ->
+            blk.lineSequence().take(75).joinToString("\n")
+        }
+        val keptDropbox = dropboxBlocks.take(5)
+        if (keptLogcat.isEmpty() && keptDropbox.isEmpty()) {
+            "（系统 crash 缓冲区与 dropbox 中暂未检索到 com.android.launcher 相关崩溃堆栈）"
+        } else {
+            buildString {
+                if (keptLogcat.isNotEmpty()) {
+                    appendLine("[logcat -b crash]")
+                    appendLine(keptLogcat.joinToString("\n---\n"))
+                }
+                if (keptDropbox.isNotEmpty()) {
+                    if (isNotEmpty()) appendLine()
+                    appendLine("[/data/system/dropbox]")
+                    appendLine(keptDropbox.joinToString("\n---\n"))
+                }
+            }.trim().take(18_000)
+        }
+    }.getOrDefault("")
 }

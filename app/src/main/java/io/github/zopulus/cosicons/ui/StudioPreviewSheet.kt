@@ -382,17 +382,21 @@ private fun BentoPreviewStageCard(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(gutter),
                             ) {
-                                val origImg = remember(rawLayers.preview240) { rawLayers.preview240.asImageBitmap() }
+                                val origImg = remember(rawLayers.preview240) {
+                                    rawLayers.preview240.takeIf { !it.isRecycled }?.asImageBitmap()
+                                }
                                 Box(
                                     modifier = Modifier
                                         .size(cell)
                                         .clip(iconShapes.icon1x1),
                                 ) {
-                                    Image(
-                                        bitmap = origImg,
-                                        contentDescription = "原图",
-                                        modifier = Modifier.fillMaxSize(),
-                                    )
+                                    if (origImg != null) {
+                                        Image(
+                                            bitmap = origImg,
+                                            contentDescription = "原图",
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
                                 }
 
                                 Box(modifier = Modifier.size(cell)) {
@@ -626,42 +630,46 @@ private fun GpuScaledPreviewTile(
         contentAlignment = Alignment.Center,
     ) {
         if (mode == IconTargetMode.ART_PLUS) {
-            val bgImg = remember(bgBitmap) { bgBitmap.asImageBitmap() }
-            Image(
-                bitmap = bgImg,
-                contentDescription = null,
-                contentScale = contentScale,
-                modifier = Modifier.fillMaxSize(),
-            )
+            val bgImg = remember(bgBitmap) { bgBitmap.takeIf { !it.isRecycled }?.asImageBitmap() }
+            if (bgImg != null) {
+                Image(
+                    bitmap = bgImg,
+                    contentDescription = null,
+                    contentScale = contentScale,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
 
-        val fgImg = remember(fgBitmap) { fgBitmap.asImageBitmap() }
-        Image(
-            bitmap = fgImg,
-            contentDescription = null,
-            contentScale = contentScale,
-            colorFilter = if (mode == IconTargetMode.MONET) ColorFilter.tint(monetFg) else null,
-            modifier = Modifier
-                .fillMaxSize()
-                .then(
-                    if (isFullBleed && contentScale == ContentScale.Fit) {
-                        Modifier.clip(shape)
-                    } else {
-                        Modifier
+        val fgImg = remember(fgBitmap) { fgBitmap.takeIf { !it.isRecycled }?.asImageBitmap() }
+        if (fgImg != null) {
+            Image(
+                bitmap = fgImg,
+                contentDescription = null,
+                contentScale = contentScale,
+                colorFilter = if (mode == IconTargetMode.MONET) ColorFilter.tint(monetFg) else null,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (isFullBleed && contentScale == ContentScale.Fit) {
+                            Modifier.clip(shape)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .graphicsLayer {
+                        val sc = if (!scaleEnabled) {
+                            1f
+                        } else {
+                            val base = renderedAtRatio.coerceAtLeast(0.35f)
+                            (liveRatioProvider() / base).coerceIn(0.40f, 2.40f)
+                        }
+                        scaleX = sc
+                        scaleY = sc
+                        transformOrigin = fgOrigin
                     },
-                )
-                .graphicsLayer {
-                    val sc = if (!scaleEnabled) {
-                        1f
-                    } else {
-                        val base = renderedAtRatio.coerceAtLeast(0.35f)
-                        (liveRatioProvider() / base).coerceIn(0.40f, 2.40f)
-                    }
-                    scaleX = sc
-                    scaleY = sc
-                    transformOrigin = fgOrigin
-                },
-        )
+            )
+        }
     }
 }
 
@@ -801,17 +809,21 @@ private fun NormalPackPreviewStageCard(
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val origImg = remember(rawLayers.preview240) { rawLayers.preview240.asImageBitmap() }
+                        val origImg = remember(rawLayers.preview240) {
+                            rawLayers.preview240.takeIf { !it.isRecycled }?.asImageBitmap()
+                        }
                         Box(
                             modifier = Modifier
                                 .size(tileSize)
                                 .clip(iconShapes.icon1x1),
                         ) {
-                            Image(
-                                bitmap = origImg,
-                                contentDescription = "原图",
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            if (origImg != null) {
+                                Image(
+                                    bitmap = origImg,
+                                    contentDescription = "原图",
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
                         }
 
                         GpuScaledPreviewTile(

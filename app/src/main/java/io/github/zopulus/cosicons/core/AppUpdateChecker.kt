@@ -19,7 +19,7 @@ sealed interface UpdateCheckResult {
 }
 
 object AppUpdateChecker {
-    const val APP_VERSION_DISPLAY = "v1.0"
+    const val APP_VERSION_DISPLAY = "v1.1"
     const val GITHUB_REPO_URL = "https://github.com/zopulus/colorosicons"
     const val AFDIAN_SPONSOR_URL = "https://afdian.com/a/zopulus/plan"
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/zopulus/colorosicons/releases/latest"
