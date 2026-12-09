@@ -46,7 +46,7 @@ object AppDiagnosticLogger {
 
     private val SK_KEY_REGEX = Regex("""\bsk-[A-Za-z0-9_\-]{8,}""")
     private val AIZA_KEY_REGEX = Regex("""\bAIza[A-Za-z0-9_\-]{10,}""")
-    private val BEARER_REGEX = Regex("""(?i)(\bBearer\s+)[A-Za-z0-9._\-]{8,}""")
+    private val BEARER_REGEX = Regex("""(?i)(\bBearer\s+)[A-Za-z0-9._\-+/=:~]{8,}""")
     private val QUERY_KEY_REGEX = Regex("""(?i)([?&](?:key|api_key|apikey|token|access_token)=)[^&\s"']+""")
     private val JSON_KEY_REGEX = Regex("""(?i)("(?:apiKey|api_key|authorization|x-api-key)"\s*:\s*")[^"]+(")""")
 
@@ -85,7 +85,8 @@ object AppDiagnosticLogger {
     fun redact(raw: String): String {
         if (raw.isEmpty()) return raw
         var out = raw
-        for (secret in dynamicSecrets) {
+        val snapshot = dynamicSecrets.toList().sortedByDescending { it.length }
+        for (secret in snapshot) {
             if (secret.length >= 6 && out.contains(secret)) {
                 out = out.replace(secret, "***")
             }
@@ -227,9 +228,9 @@ object AppDiagnosticLogger {
         val modeDetail = if (workMode == WorkMode.ROOT) {
             "ROOT 模式 (hasRoot=$hasRoot)"
         } else {
-            val style = if (packStatus.useMonet) "莫奈" else "亮暗跟随"
+            val style = packStatus.packStyle.title
             val corner = packStatus.cornerPreset?.title ?: "默认"
-            "普通模式 (生效=${packStatus.packages.size}项, 样式=$style, 圆角=$corner)"
+            "普通模式 (生效=${packStatus.packages.size}项, 风格=$style, 圆角=$corner)"
         }
         return buildString {
             appendLine("=== ColorOS 图标工坊 诊断信息 ===")
@@ -317,11 +318,16 @@ object AppDiagnosticLogger {
         }
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             ?: throw IllegalStateException("无法创建下载文件")
-        resolver.openOutputStream(uri)?.use { it.write(bytes) }
-            ?: throw IllegalStateException("无法写入下载文件流")
-        values.clear()
-        values.put(MediaStore.Downloads.IS_PENDING, 0)
-        resolver.update(uri, values, null, null)
+        try {
+            resolver.openOutputStream(uri)?.use { it.write(bytes) }
+                ?: throw IllegalStateException("无法写入下载文件流")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } catch (t: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw t
+        }
         "${Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath}/$fileName"
     }
 

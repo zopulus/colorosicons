@@ -34,6 +34,7 @@ import io.github.zopulus.cosicons.core.CustomTileSlot
 import io.github.zopulus.cosicons.core.FolderBackupItem
 import io.github.zopulus.cosicons.core.GeneratedStudioBundle
 import io.github.zopulus.cosicons.core.IconPackCornerPreset
+import io.github.zopulus.cosicons.core.IconPackStyle
 import io.github.zopulus.cosicons.core.IconTargetMode
 import io.github.zopulus.cosicons.core.InstalledPackStatus
 import io.github.zopulus.cosicons.core.LocalAiExtensionState
@@ -42,7 +43,6 @@ import io.github.zopulus.cosicons.core.ManagedByMode
 import io.github.zopulus.cosicons.core.OnnxSalientSegmenter
 import io.github.zopulus.cosicons.core.PreparedIconLayers
 import io.github.zopulus.cosicons.core.PureIconScanner
-import io.github.zopulus.cosicons.core.RawIconLayers
 import io.github.zopulus.cosicons.core.RootDeployer
 import io.github.zopulus.cosicons.core.SafeBitmaps
 import io.github.zopulus.cosicons.core.StagedByMode
@@ -50,6 +50,7 @@ import io.github.zopulus.cosicons.core.StudioStyleConfig
 import io.github.zopulus.cosicons.core.UnifiedIconComposer
 import io.github.zopulus.cosicons.core.UpdateCheckResult
 import io.github.zopulus.cosicons.core.WorkMode
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -62,7 +63,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -89,18 +89,20 @@ data class StudioCropRequest(
 data class StudioSession(
     val app: AppIconEntry,
     val targetMode: IconTargetMode,
-    val rawLayers: RawIconLayers? = null,
+    val originalPreview240: Bitmap? = null,
     val preparedLayers: PreparedIconLayers? = null,
     val aiBaseBundle: GeneratedStudioBundle? = null,
     val previewBundle: GeneratedStudioBundle? = null,
     val modeSafeRatio: Float,
     val renderedAtRatio: Float,
     val brandTintWhite: Boolean,
+    val renderedBrandTintWhite: Boolean = brandTintWhite,
     val customModeEnabled: Boolean = false,
     val customTiles: Map<CustomTileSlot, Bitmap> = emptyMap(),
     val customScale: Float = 1.00f,
     val renderedCustomScale: Float = 1.00f,
     val pendingCrop: StudioCropRequest? = null,
+    val isApplyingCrop: Boolean = false,
     val isBottomBleed: Boolean = false,
     val isFullBleed: Boolean = false,
     val isGenerating: Boolean = false,
@@ -167,6 +169,7 @@ data class CloudChatSession(
     val pendingAttachments: List<CloudChatAttachment> = emptyList(),
     val messages: List<CloudChatMessage> = emptyList(),
     val isApplying: Boolean = false,
+    val isReverting: Boolean = false,
     val isRestoringHistory: Boolean = false,
     val pendingInputRestore: Pair<Long, String>? = null,
 ) {
@@ -198,10 +201,9 @@ data class BatchProgress(
 )
 
 data class UiState(
-    val settingsReady: Boolean = false,
     val isLoading: Boolean = true,
     val workMode: WorkMode = WorkMode.NORMAL,
-    val packUseMonet: Boolean = false,
+    val packStyle: IconPackStyle = IconPackStyle.DARK,
     val packCornerPreset: IconPackCornerPreset = IconPackCornerPreset.ROUNDED_RECT,
     val packStagedByMode: StagedByMode = StagedByMode(),
     val packPendingByMode: StagedByMode = StagedByMode(),
@@ -301,19 +303,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var customPreviewJob: Job? = null
     private var cropLoadJob: Job? = null
     private val historyMutex = Mutex()
+    private val refreshMutex = Mutex()
     private val runningCloudChatJobs = ConcurrentHashMap<String, Job>()
     private var localAiDownloadJob: Job? = null
     private var updateCheckJob: Job? = null
-    private var pendingInstallApk: File? = null
-    private var pendingInstallAction: (() -> Unit)? = null
+    @Volatile private var pendingInstallApk: File? = null
+    @Volatile private var pendingInstallAction: (() -> Unit)? = null
     private val nextMsgId = AtomicLong(System.currentTimeMillis())
     private val warmChatSessions = LinkedHashMap<String, CloudChatSession>(4, 0.75f, true)
 
     private data class StudioParamTick(
         val sessionAppPkg: String,
+        val targetMode: IconTargetMode,
         val safeRatio: Float,
         val brandTintWhite: Boolean,
         val prepared: PreparedIconLayers,
+        val includeLargeTiles: Boolean,
         val seq: Long,
     )
 
@@ -325,9 +330,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val seq: Long,
     )
 
-    private var tickSeq = 1L
+    private val tickSeq = AtomicLong(1L)
     private val studioParamTicks = MutableStateFlow<StudioParamTick?>(null)
-    private val cloudRatioTicks = MutableStateFlow<CloudRatioTick?>(null)
+    private val runningCloudRatioJobs = ConcurrentHashMap<String, Job>()
+
+    @Volatile
+    internal var testSliderRecomposeHook: (suspend (IconTargetMode) -> Unit)? = null
+
+    @Volatile
+    internal var testCropApplyHook: (() -> Unit)? = null
+
+    @Volatile
+    internal var testSkipPackBuildOnImport: Boolean = false
+
+    private val aiPrefsLock = Any()
+    @Volatile
+    private var aiPrefsHydrated = false
 
     private val _studioLiveRatio = MutableStateFlow(0.72f)
     val studioLiveRatio: StateFlow<Float> = _studioLiveRatio.asStateFlow()
@@ -342,20 +360,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     )
 
     private fun inferProviderNameFromUrl(rawUrl: String): String {
-        val lower = rawUrl.trim().lowercase()
-        return when {
-            lower.contains("deepseek") -> "DeepSeek"
-            lower.contains("omniai") -> "OmniAI"
-            lower.contains("openai.com") -> "OpenAI"
-            lower.contains("googleapis.com") || lower.contains("gemini") -> "Google Gemini"
-            lower.contains("anthropic") -> "Anthropic"
-            lower.contains("siliconflow") -> "硅基流动"
-            lower.contains("openrouter") -> "OpenRouter"
-            else -> runCatching {
-                val withScheme = if (lower.startsWith("http")) rawUrl.trim() else "https://${rawUrl.trim()}"
-                Uri.parse(withScheme).host?.removePrefix("api.")?.removePrefix("www.")?.takeIf { it.isNotBlank() }
-            }.getOrNull() ?: "自定义供应商"
-        }
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return "自定义供应商"
+        return runCatching {
+            val withScheme = if (trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                trimmed
+            } else {
+                "https://$trimmed"
+            }
+            Uri.parse(withScheme).host
+                ?.removePrefix("api.")
+                ?.removePrefix("www.")
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull() ?: "自定义供应商"
     }
 
     private fun buildDefaultSlotRatios(cfg: StudioStyleConfig): Map<ChatSlotKey, Float> {
@@ -368,11 +387,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return map
     }
 
+    private fun Job.isInFlight(): Boolean = !isCompleted && !isCancelled
+
     private fun jobKeyFor(pkg: String, slot: ChatSlotKey): String = "$pkg:${slot.storageKey}"
 
     private fun hasActiveJobsForPackage(pkg: String): Boolean {
         val prefix = "$pkg:"
-        return runningCloudChatJobs.entries.any { it.key.startsWith(prefix) && it.value.isActive }
+        return runningCloudChatJobs.entries.any { it.key.startsWith(prefix) && it.value.isInFlight() }
     }
 
     private fun cancelJobsForPackage(pkg: String) {
@@ -385,7 +406,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun syncKeepAliveService() {
-        val activeCnt = runningCloudChatJobs.values.count { it.isActive }
+        val activeCnt = runningCloudChatJobs.values.count { it.isInFlight() }
         AiRedrawKeepAliveService.syncActiveCount(getApplication(), activeCnt)
     }
 
@@ -451,47 +472,72 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val effort = runCatching { AiReasoningEffort.valueOf(effortRaw) }.getOrDefault(AiReasoningEffort.FOLLOW_MODEL)
 
         val storedJson = prefs.getString("ai_providers_v1", null)
-        val legacyGemini = prefs.getString("ai_protocol", null) == "GEMINI_NATIVE"
-        val defUrl = if (legacyGemini) "https://generativelanguage.googleapis.com" else "https://api.openai.com"
-        val legacyUrl = (prefs.getString("ai_base_url", defUrl) ?: defUrl).trim()
-        val legacyKey = (prefs.getString("ai_api_key", "") ?: "").trim()
-        val legacyModel = (prefs.getString("ai_model", "gpt-4o") ?: "gpt-4o").trim()
+        val hasLegacyKeys = prefs.contains("ai_protocol") ||
+            prefs.contains("ai_base_url") ||
+            prefs.contains("ai_api_key") ||
+            prefs.contains("ai_model")
 
         val providers = if (storedJson != null) {
+            if (hasLegacyKeys) {
+                prefs.edit()
+                    .remove("ai_protocol")
+                    .remove("ai_base_url")
+                    .remove("ai_api_key")
+                    .remove("ai_model")
+                    .apply()
+            }
             deserializeAiProviders(storedJson)
-        } else if (legacyKey.isNotEmpty() || (legacyUrl.isNotEmpty() && legacyUrl != "https://api.openai.com")) {
-            val migrated = listOf(
-                AiProviderEntry(
-                    id = "prov_migrated",
-                    name = inferProviderNameFromUrl(legacyUrl),
-                    baseUrl = legacyUrl,
-                    apiKey = legacyKey,
-                    models = listOfNotNull(legacyModel.takeIf { it.isNotEmpty() }),
-                ),
-            )
-            prefs.edit()
-                .putString("ai_providers_v1", serializeAiProviders(migrated))
-                .putString("ai_active_provider_id", "prov_migrated")
-                .apply()
-            migrated
         } else {
-            emptyList()
+            val legacyGemini = prefs.getString("ai_protocol", null) == "GEMINI_NATIVE"
+            val defUrl = if (legacyGemini) "https://generativelanguage.googleapis.com" else "https://api.openai.com"
+            val legacyUrl = (prefs.getString("ai_base_url", defUrl) ?: defUrl).trim()
+            val legacyKey = (prefs.getString("ai_api_key", "") ?: "").trim()
+            val legacyModel = (prefs.getString("ai_model", "gpt-4o") ?: "gpt-4o").trim()
+            if (legacyKey.isNotEmpty() || (legacyUrl.isNotEmpty() && legacyUrl != "https://api.openai.com")) {
+                val migrated = listOf(
+                    AiProviderEntry(
+                        id = "prov_migrated",
+                        name = inferProviderNameFromUrl(legacyUrl),
+                        baseUrl = legacyUrl,
+                        apiKey = legacyKey,
+                        models = listOfNotNull(legacyModel.takeIf { it.isNotEmpty() }),
+                        selectedModel = legacyModel,
+                    ),
+                )
+                prefs.edit()
+                    .putString("ai_providers_v1", serializeAiProviders(migrated))
+                    .putString("ai_active_provider_id", "prov_migrated")
+                    .remove("ai_protocol")
+                    .remove("ai_base_url")
+                    .remove("ai_api_key")
+                    .remove("ai_model")
+                    .apply()
+                migrated
+            } else {
+                if (hasLegacyKeys) {
+                    prefs.edit()
+                        .remove("ai_protocol")
+                        .remove("ai_base_url")
+                        .remove("ai_api_key")
+                        .remove("ai_model")
+                        .apply()
+                }
+                emptyList()
+            }
         }
 
         val savedActiveId = prefs.getString("ai_active_provider_id", "").orEmpty()
         val activeProv = providers.firstOrNull { it.id == savedActiveId } ?: providers.firstOrNull()
         val activeId = activeProv?.id.orEmpty()
         val resolvedModel = when {
-            activeProv == null -> legacyModel
+            activeProv == null -> ""
             activeProv.selectedModel.isNotEmpty() && (activeProv.models.isEmpty() || activeProv.models.contains(activeProv.selectedModel)) ->
                 activeProv.selectedModel
-            legacyModel.isNotEmpty() && (activeProv.models.isEmpty() || activeProv.models.contains(legacyModel)) ->
-                legacyModel
             else -> activeProv.models.firstOrNull().orEmpty()
         }
         val cfg = CloudAiConfig(
-            baseUrl = activeProv?.baseUrl ?: legacyUrl,
-            apiKey = activeProv?.apiKey ?: legacyKey,
+            baseUrl = activeProv?.baseUrl.orEmpty().ifBlank { "https://api.openai.com" },
+            apiKey = activeProv?.apiKey.orEmpty(),
             modelName = resolvedModel,
             reasoningEffort = effort,
         )
@@ -535,11 +581,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         AppDiagnosticLogger.registerSecrets(syncedProviders.map { it.apiKey })
         prefs.edit()
             .remove("ai_protocol")
+            .remove("ai_base_url")
+            .remove("ai_api_key")
+            .remove("ai_model")
             .putString("ai_providers_v1", serializeAiProviders(syncedProviders))
             .putString("ai_active_provider_id", resolvedActiveId)
-            .putString("ai_base_url", nextCfg.baseUrl)
-            .putString("ai_api_key", nextCfg.apiKey)
-            .putString("ai_model", nextCfg.modelName)
             .putString("ai_reasoning_effort", effort.name)
             .apply()
         _state.update {
@@ -566,40 +612,71 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return IconPackCornerPreset.fromStoredName(raw)
     }
 
-    private val _state = MutableStateFlow(UiState())
+    private fun loadPackStyleFromPrefs(): IconPackStyle {
+        val raw = prefs.getString("pack_style", null)
+        val hasLegacyMonet = prefs.contains("pack_use_monet")
+        val legacyMonet = prefs.getBoolean("pack_use_monet", false)
+        val resolved = IconPackStyle.fromStoredName(raw, legacyMonet)
+        if (hasLegacyMonet) {
+            prefs.edit()
+                .putString("pack_style", resolved.name)
+                .remove("pack_use_monet")
+                .apply()
+        }
+        return resolved
+    }
+
+    private fun ensureAiStateHydrated() {
+        if (aiPrefsHydrated) return
+        synchronized(aiPrefsLock) {
+            if (aiPrefsHydrated) return
+            val initialAiState = loadInitialAiStateFromPrefs()
+            AppDiagnosticLogger.registerSecrets(
+                initialAiState.providers.map { it.apiKey } + initialAiState.config.apiKey,
+            )
+            _state.update {
+                it.copy(
+                    cloudAiConfig = initialAiState.config,
+                    aiProviders = initialAiState.providers,
+                    activeAiProviderId = initialAiState.activeProviderId,
+                )
+            }
+            aiPrefsHydrated = true
+        }
+    }
+
+    private fun buildInitialUiStateSync(): UiState {
+        val autoCheck = prefs.getBoolean("auto_check_update", true)
+        val initialStyle = loadPackStyleFromPrefs()
+        return UiState(
+            workMode = loadWorkModeFromPrefs(),
+            aiRedrawBackend = loadAiRedrawBackendFromPrefs(),
+            packStyle = initialStyle,
+            packCornerPreset = loadPackCornerFromPrefs(),
+            styleConfig = StudioStyleConfig(
+                darkSafeRatio = prefs.getFloat("dark_safe_ratio", 0.72f),
+                artSafeRatio = prefs.getFloat("art_safe_ratio", 0.72f),
+                monetSafeRatio = prefs.getFloat("monet_safe_ratio", 0.72f),
+                tintPureWhiteForegroundWithBrand = prefs.getBoolean("brand_tint_white", true),
+            ),
+            autoCheckUpdate = autoCheck,
+        )
+    }
+
+    private val _state = MutableStateFlow(buildInitialUiStateSync())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     init {
-        viewModelScope.launch(Dispatchers.IO) {
-            val initialAiState = loadInitialAiStateFromPrefs()
-            val autoCheck = prefs.getBoolean("auto_check_update", true)
-            _state.update { it.copy(
-                settingsReady = true,
-                workMode = loadWorkModeFromPrefs(),
-                aiRedrawBackend = loadAiRedrawBackendFromPrefs(),
-                packUseMonet = prefs.getBoolean("pack_use_monet", false),
-                packCornerPreset = loadPackCornerFromPrefs(),
-                styleConfig = StudioStyleConfig(
-                    darkSafeRatio = prefs.getFloat("dark_safe_ratio", 0.72f),
-                    artSafeRatio = prefs.getFloat("art_safe_ratio", 0.72f),
-                    monetSafeRatio = prefs.getFloat("monet_safe_ratio", 0.72f),
-                    tintPureWhiteForegroundWithBrand = prefs.getBoolean("brand_tint_white", true),
-                ),
-                cloudAiConfig = initialAiState.config,
-                aiProviders = initialAiState.providers,
-                activeAiProviderId = initialAiState.activeProviderId,
-                autoCheckUpdate = autoCheck,
-            ) }
-            if (autoCheck) {
-                viewModelScope.launch {
-                    delay(1600L)
-                    if (_state.value.autoCheckUpdate) {
-                        checkForAppUpdate(manual = false)
-                    }
+        if (_state.value.autoCheckUpdate) {
+            viewModelScope.launch {
+                delay(1600L)
+                if (_state.value.autoCheckUpdate) {
+                    checkForAppUpdate(manual = false)
                 }
             }
-            AppDiagnosticLogger.install(app)
-            AppDiagnosticLogger.registerSecrets(initialAiState.providers.map { it.apiKey } + initialAiState.config.apiKey)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            ensureAiStateHydrated()
             AppDiagnosticLogger.info(
                 "App",
                 "启动初始化 ver=${AppUpdateChecker.APP_VERSION_DISPLAY}, workMode=${_state.value.workMode.name}",
@@ -641,15 +718,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             refreshAppListInternal(showSpinner = false)
         }
         viewModelScope.launch {
-            studioParamTicks.filterNotNull().collectLatest { tick ->
+            studioParamTicks.collectLatest { tick ->
+                if (tick == null) return@collectLatest
                 val snapSession = _state.value.studioSession ?: return@collectLatest
                 if (snapSession.app.packageName != tick.sessionAppPkg) return@collectLatest
+                if (snapSession.targetMode != tick.targetMode) return@collectLatest
                 if (snapSession.hasCustomImage || snapSession.customModeEnabled) return@collectLatest
                 val prepared = tick.prepared
                 if (snapSession.preparedLayers !== prepared) return@collectLatest
                 val baseBundle = snapSession.aiBaseBundle ?: snapSession.previewBundle ?: return@collectLatest
                 val base = _state.value.styleConfig
-                val cfg = when (snapSession.targetMode) {
+                val cfg = when (tick.targetMode) {
                     IconTargetMode.DARK -> base.copy(
                         darkSafeRatio = tick.safeRatio,
                         tintPureWhiteForegroundWithBrand = tick.brandTintWhite,
@@ -659,11 +738,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val recomposed = try {
                     withContext(Dispatchers.Default) {
+                        testSliderRecomposeHook?.invoke(tick.targetMode)
                         composer.recomposeSingleMode(
                             prepared = prepared,
                             baseBundle = baseBundle,
-                            mode = snapSession.targetMode,
+                            mode = tick.targetMode,
                             config = cfg,
+                            includeLargeTiles = tick.includeLargeTiles,
                         )
                     }
                 } catch (ce: CancellationException) {
@@ -672,11 +753,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     AppDiagnosticLogger.warn("StudioPreview", "重算安全区比例失败 pkg=${tick.sessionAppPkg}", t)
                     return@collectLatest
                 }
+                var accepted = false
                 _state.update { st ->
                     val s = st.studioSession ?: return@update st
-                    if (s.app.packageName != tick.sessionAppPkg) return@update st
+                    if (s.app.packageName != tick.sessionAppPkg || s.targetMode != tick.targetMode) return@update st
                     if (s.hasCustomImage || s.customModeEnabled) return@update st
                     if (s.preparedLayers !== prepared) return@update st
+                    if (abs(s.modeSafeRatio - tick.safeRatio) >= 0.002f || s.brandTintWhite != tick.brandTintWhite) {
+                        return@update st
+                    }
+                    accepted = true
                     st.copy(
                         studioSession = s.copy(
                             aiBaseBundle = recomposed,
@@ -684,27 +770,58 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             modeSafeRatio = tick.safeRatio,
                             renderedAtRatio = tick.safeRatio,
                             brandTintWhite = tick.brandTintWhite,
+                            renderedBrandTintWhite = tick.brandTintWhite,
                         ),
                     )
                 }
+                if (!accepted) {
+                    val keep = _state.value.studioSession?.let {
+                        it.previewBundle?.allBitmaps().orEmpty() +
+                            it.aiBaseBundle?.allBitmaps().orEmpty() +
+                            it.preparedLayers?.plateBitmaps().orEmpty()
+                    }.orEmpty()
+                    recomposed.recycleOwnedBitmaps(preserve = keep)
+                }
             }
         }
-        viewModelScope.launch {
-            cloudRatioTicks.filterNotNull().collectLatest { tick ->
-                val snapChat = _state.value.cloudChatSession ?: return@collectLatest
-                if (snapChat.app.packageName != tick.sessionAppPkg) return@collectLatest
+    }
+
+    private fun cancelCloudRatioJobsForPackage(pkg: String? = null) {
+        if (pkg == null) {
+            for (job in runningCloudRatioJobs.values) {
+                job.cancel()
+            }
+            runningCloudRatioJobs.clear()
+            return
+        }
+        val prefix = "$pkg:"
+        val keys = runningCloudRatioJobs.keys.filter { it.startsWith(prefix) }
+        for (k in keys) {
+            runningCloudRatioJobs.remove(k)?.cancel()
+        }
+    }
+
+    private fun launchCloudRatioRecompose(tick: CloudRatioTick) {
+        val jobKey = jobKeyFor(tick.sessionAppPkg, tick.slot)
+        runningCloudRatioJobs.remove(jobKey)?.cancel()
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val snapChat = _state.value.cloudChatSession ?: return@launch
+                if (snapChat.app.packageName != tick.sessionAppPkg) return@launch
                 val slot = tick.slot
                 val draft = tick.draft
-                if (snapChat.slotDrafts[slot] !== draft) return@collectLatest
-                if (draft.rawBitmap.isRecycled) return@collectLatest
+                if (snapChat.slotDrafts[slot] !== draft) return@launch
+                if (draft.rawBitmap.isRecycled) return@launch
                 val baseCfg = _state.value.styleConfig
                 val cfg = when (slot.mode) {
                     IconTargetMode.DARK -> baseCfg.copy(darkSafeRatio = tick.safeRatio)
                     IconTargetMode.ART_PLUS -> baseCfg.copy(artSafeRatio = tick.safeRatio)
                     IconTargetMode.MONET -> baseCfg.copy(monetSafeRatio = tick.safeRatio)
                 }
+                val includeLarge = _state.value.workMode == WorkMode.ROOT
                 val recomposed = try {
                     withContext(Dispatchers.Default) {
+                        testSliderRecomposeHook?.invoke(slot.mode)
                         composer.composeFromCloudRedraw(
                             aiBitmap = draft.rawBitmap,
                             alreadyTransparentForeground = draft.transparentForeground,
@@ -713,27 +830,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             config = cfg,
                             artBgBitmap = draft.artBgBitmap,
                             multiRatioSlots = draft.multiRatioSlots,
+                            includeLargeTiles = includeLarge,
                         )
                     }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
                     AppDiagnosticLogger.warn("AiPreview", "重算 AI 重绘比例失败 pkg=${tick.sessionAppPkg}", t)
-                    return@collectLatest
+                    return@launch
                 }
                 var savedSnapshot: CloudChatSession? = null
+                var accepted = false
                 _state.update { st ->
                     val s = st.cloudChatSession ?: return@update st
                     if (s.app.packageName != tick.sessionAppPkg) return@update st
                     if (s.slotDrafts[slot] !== draft) return@update st
+                    val desiredRatio = s.slotSafeRatios[slot]
+                    if (desiredRatio != null && abs(desiredRatio - tick.safeRatio) >= 0.002f) {
+                        return@update st
+                    }
+                    accepted = true
                     val updatedDraft = draft.copy(bundle = recomposed, safeRatio = tick.safeRatio)
-                    val nextSession = s.copy(slotDrafts = s.slotDrafts + (slot to updatedDraft))
+                    val syncedMessages = if (s.messages.any { it.snapshotDraft === draft }) {
+                        s.messages.map { m -> if (m.snapshotDraft === draft) m.copy(snapshotDraft = updatedDraft) else m }
+                    } else {
+                        s.messages
+                    }
+                    val nextSession = s.copy(
+                        slotDrafts = s.slotDrafts + (slot to updatedDraft),
+                        messages = syncedMessages,
+                    )
                     savedSnapshot = nextSession
                     st.copy(cloudChatSession = nextSession)
                 }
+                if (!accepted) {
+                    recomposed.recycleOwnedBitmaps()
+                }
                 savedSnapshot?.let { persistChatSessionAsync(it) }
+            } finally {
+                runningCloudRatioJobs.remove(jobKey, coroutineContext[Job])
             }
         }
+        runningCloudRatioJobs[jobKey] = job
+        job.start()
     }
 
     private fun postSnack(msg: String) {
@@ -821,20 +960,41 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // -----------------------------------------------------------------------
 
     fun setLocalMode(mode: IconTargetMode) {
-        _state.update { it.copy(localMode = mode) }
+        _state.update { s ->
+            if (s.localMode == mode) {
+                s
+            } else if (s.workMode == WorkMode.NORMAL && s.localAdaptedTab == AdaptedFilterTab.STAGED) {
+                s.copy(
+                    localMode = mode,
+                    localSelecting = false,
+                    localSelectedStaged = emptySet(),
+                )
+            } else {
+                s.copy(localMode = mode)
+            }
+        }
     }
 
     fun setLocalAdaptedTab(tab: AdaptedFilterTab) {
         _state.update { s ->
-            if (s.localAdaptedTab == tab) s
-            else s.copy(
-                localAdaptedTab = tab,
-                localSelecting = false,
-                localSelectedDark = emptySet(),
-                localSelectedArt = emptySet(),
-                localSelectedMonet = emptySet(),
-                localSelectedStaged = emptySet(),
-            )
+            if (s.localAdaptedTab == tab) {
+                s
+            } else {
+                val crossingStagedBoundary =
+                    (s.localAdaptedTab == AdaptedFilterTab.STAGED) != (tab == AdaptedFilterTab.STAGED)
+                if (crossingStagedBoundary) {
+                    s.copy(
+                        localAdaptedTab = tab,
+                        localSelecting = false,
+                        localSelectedDark = emptySet(),
+                        localSelectedArt = emptySet(),
+                        localSelectedMonet = emptySet(),
+                        localSelectedStaged = emptySet(),
+                    )
+                } else {
+                    s.copy(localAdaptedTab = tab)
+                }
+            }
         }
     }
 
@@ -857,6 +1017,44 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 updateLocalSelectedSet(s.copy(localSelecting = true), mode, nextSet)
             }
         }
+    }
+
+    fun enterLocalMultiSelectFromSearch(initialPkg: String) {
+        _state.update { s ->
+            if (s.localAdaptedTab == AdaptedFilterTab.STAGED) {
+                val stagedBucket = if (s.workMode == WorkMode.NORMAL) {
+                    s.packStagedByMode.forMode(s.localMode)
+                } else {
+                    s.stagedByMode.allPackages
+                }
+                if (stagedBucket.contains(initialPkg)) {
+                    s.copy(
+                        localSelecting = true,
+                        localSelectedStaged = s.localSelectedStaged + initialPkg,
+                    )
+                } else {
+                    val mode = s.localMode
+                    val nextSet = s.selectedForLocal(mode) + initialPkg
+                    updateLocalSelectedSet(
+                        s.copy(
+                            localAdaptedTab = AdaptedFilterTab.UNADAPTED,
+                            localSelecting = true,
+                            localSelectedStaged = emptySet(),
+                        ),
+                        mode,
+                        nextSet,
+                    )
+                }
+            } else {
+                val mode = s.localMode
+                val nextSet = s.selectedForLocal(mode) + initialPkg
+                updateLocalSelectedSet(s.copy(localSelecting = true), mode, nextSet)
+            }
+        }
+    }
+
+    internal fun setAppsForTest(apps: List<AppIconEntry>) {
+        _state.update { it.copy(isLoading = false, apps = apps) }
     }
 
     fun exitLocalMultiSelect() {
@@ -937,6 +1135,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             viewModelScope.launch(Dispatchers.IO) {
+                hydrateAllCachedArtPlusDraftsForRoot()
                 val rootOk = RootDeployer.checkRootAccess()
                 AppDiagnosticLogger.info("WorkMode", "切换至 ROOT 模式 (hasRoot=$rootOk)")
                 if (!rootOk) {
@@ -965,10 +1164,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun updatePackUseMonet(enabled: Boolean) {
+    fun updatePackStyle(style: IconPackStyle) {
         if (_state.value.busyMessage != null) return
-        prefs.edit().putBoolean("pack_use_monet", enabled).apply()
-        _state.update { it.copy(packUseMonet = enabled) }
+        prefs.edit().putString("pack_style", style.name).apply()
+        _state.update { it.copy(packStyle = style) }
     }
 
     fun updatePackCornerPreset(preset: IconPackCornerPreset) {
@@ -1051,60 +1250,61 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    @Synchronized
-    private fun refreshAppListInternal(showSpinner: Boolean) {
-        if (showSpinner) {
-            _state.update { it.copy(isLoading = true) }
-        }
-        val appCtx = getApplication<Application>()
-        val isRootMode = _state.value.workMode == WorkMode.ROOT
-        val rootOk = if (isRootMode) RootDeployer.checkRootAccess() else false
-        var managed = RootDeployer.getManagedByMode(appCtx)
-        if (isRootMode && rootOk) {
-            RootDeployer.ensureSelfUxIcons(appCtx)
-            RootDeployer.syncManagedActivityAliasPrefixes(appCtx, managed)
-        }
-        val uxState = if (isRootMode && rootOk) {
-            RootDeployer.scanUxIconStates(appCtx, managed).also {
-                managed = RootDeployer.getManagedByMode(appCtx)
+    private suspend fun refreshAppListInternal(showSpinner: Boolean) = refreshMutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (showSpinner) {
+                _state.update { it.copy(isLoading = true) }
             }
-        } else {
-            RootDeployer.scanOfficialModesWithoutRoot(appCtx)
-        }
-        val staged = RootDeployer.scanModuleStage(appCtx)
-        val packStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-        val packStatus = CompanionIconPackBuilder.queryInstalledPackStatus(appCtx)
-        val packPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, packStatus)
-        val backups = RootDeployer.listFolderBackups(appCtx)
-        val allScannedApps = PureIconScanner.scanLauncherApps(appCtx, uxState)
-
-        _state.update { s ->
-            if ((s.workMode == WorkMode.ROOT) != isRootMode) return@update s
-            val validPkgs = allScannedApps.mapTo(HashSet()) { it.packageName }
-            val activeStagedPool = if (s.workMode == WorkMode.NORMAL) {
-                packStaged.forMode(s.localMode)
+            val appCtx = getApplication<Application>()
+            val isRootMode = _state.value.workMode == WorkMode.ROOT
+            val rootOk = if (isRootMode) RootDeployer.checkRootAccess() else false
+            var managed = RootDeployer.getManagedByMode(appCtx)
+            if (isRootMode && rootOk) {
+                RootDeployer.ensureSelfUxIcons(appCtx)
+                RootDeployer.syncManagedActivityAliasPrefixes(appCtx, managed)
+            }
+            val uxState = if (isRootMode && rootOk) {
+                RootDeployer.scanUxIconStates(appCtx, managed).also {
+                    managed = RootDeployer.getManagedByMode(appCtx)
+                }
             } else {
-                staged.allPackages
+                RootDeployer.scanOfficialModesWithoutRoot(appCtx)
             }
-            s.copy(
-                isLoading = false,
-                hasRoot = rootOk,
-                apps = allScannedApps,
-                managedByMode = managed,
-                stagedByMode = staged,
-                packStagedByMode = packStaged,
-                packPendingByMode = packPending,
-                installedPackStatus = packStatus,
-                folderBackups = backups,
-                localSelectedDark = s.localSelectedDark.intersect(validPkgs),
-                localSelectedArt = s.localSelectedArt.intersect(validPkgs),
-                localSelectedMonet = s.localSelectedMonet.intersect(validPkgs),
-                localSelectedStaged = s.localSelectedStaged.intersect(activeStagedPool),
-                uxRestorableDark = if (isRootMode && rootOk) uxState.restorableDark else managed.dark,
-                uxRestorableArt = if (isRootMode && rootOk) uxState.restorableArtPlus else managed.artPlus,
-                uxRestorableMonet = if (isRootMode && rootOk) uxState.restorableMonet else managed.monet,
-                uxRestorableAll = if (isRootMode && rootOk) uxState.restorableAll else managed.allPackages,
-            )
+            val staged = RootDeployer.scanModuleStage(appCtx)
+            val packStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
+            val packStatus = CompanionIconPackBuilder.queryInstalledPackStatus(appCtx)
+            val packPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, packStatus)
+            val backups = RootDeployer.listFolderBackups(appCtx)
+            val allScannedApps = PureIconScanner.scanLauncherApps(appCtx, uxState)
+
+            _state.update { s ->
+                if ((s.workMode == WorkMode.ROOT) != isRootMode) return@update s
+                val validPkgs = allScannedApps.mapTo(HashSet()) { it.packageName }
+                val activeStagedPool = if (s.workMode == WorkMode.NORMAL) {
+                    packStaged.forMode(s.localMode)
+                } else {
+                    staged.allPackages
+                }
+                s.copy(
+                    isLoading = false,
+                    hasRoot = rootOk,
+                    apps = allScannedApps,
+                    managedByMode = managed,
+                    stagedByMode = staged,
+                    packStagedByMode = packStaged,
+                    packPendingByMode = packPending,
+                    installedPackStatus = packStatus,
+                    folderBackups = backups,
+                    localSelectedDark = s.localSelectedDark.intersect(validPkgs),
+                    localSelectedArt = s.localSelectedArt.intersect(validPkgs),
+                    localSelectedMonet = s.localSelectedMonet.intersect(validPkgs),
+                    localSelectedStaged = s.localSelectedStaged.intersect(activeStagedPool),
+                    uxRestorableDark = if (isRootMode && rootOk) uxState.restorableDark else managed.dark,
+                    uxRestorableArt = if (isRootMode && rootOk) uxState.restorableArtPlus else managed.artPlus,
+                    uxRestorableMonet = if (isRootMode && rootOk) uxState.restorableMonet else managed.monet,
+                    uxRestorableAll = if (isRootMode && rootOk) uxState.restorableAll else managed.allPackages,
+                )
+            }
         }
     }
 
@@ -1138,10 +1338,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
         _state.update { it.copy(studioSession = placeholderSession) }
 
+        val includeLarge = snap.workMode == WorkMode.ROOT
         previewLoadJob = viewModelScope.launch {
             val loaded = try {
                 withContext(Dispatchers.Default) {
-                    val stagedMeta = if (snap.workMode == WorkMode.NORMAL) {
+                    val stagedMeta = if (!includeLarge) {
                         CompanionIconPackBuilder.loadPackStageMeta(getApplication(), app.packageName)
                     } else {
                         RootDeployer.loadStagedMeta(getApplication(), app.packageName)
@@ -1161,27 +1362,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         IconTargetMode.MONET -> snap.styleConfig.copy(monetSafeRatio = initialRatio)
                     }
                     val raw = PureIconScanner.extractRawLayers(getApplication(), app.packageName) ?: return@withContext null
-                    val prepared = composer.prepareLayers(raw)
-                    val bundle = composer.recomposeSingleMode(
-                        prepared = prepared,
-                        baseBundle = UnifiedIconComposer.emptyStubBundle,
-                        mode = mode,
-                        config = cfg,
-                    )
-                    StudioSession(
-                        app = app,
-                        targetMode = mode,
-                        rawLayers = raw,
-                        preparedLayers = prepared,
-                        aiBaseBundle = bundle,
-                        previewBundle = bundle,
-                        modeSafeRatio = initialRatio,
-                        renderedAtRatio = initialRatio,
-                        brandTintWhite = initialTintWhite,
-                        isBottomBleed = prepared.bottomBleed,
-                        isFullBleed = prepared.isFullBleedIllustration,
-                        isGenerating = false,
-                    )
+                    var keepPreview240 = false
+                    var prepared: PreparedIconLayers? = null
+                    try {
+                        prepared = composer.prepareLayers(
+                            layers = raw,
+                            targetMode = mode,
+                            includeLargeTiles = includeLarge,
+                        )
+                        raw.recycleNonPreviewLayers()
+                        val bundle = composer.recomposeSingleMode(
+                            prepared = prepared,
+                            baseBundle = UnifiedIconComposer.emptyStubBundle,
+                            mode = mode,
+                            config = cfg,
+                            includeLargeTiles = includeLarge,
+                        )
+                        keepPreview240 = true
+                        StudioSession(
+                            app = app,
+                            targetMode = mode,
+                            originalPreview240 = raw.preview240,
+                            preparedLayers = prepared,
+                            aiBaseBundle = bundle,
+                            previewBundle = bundle,
+                            modeSafeRatio = initialRatio,
+                            renderedAtRatio = initialRatio,
+                            brandTintWhite = initialTintWhite,
+                            isBottomBleed = prepared.bottomBleed,
+                            isFullBleed = prepared.isFullBleedIllustration,
+                            isGenerating = false,
+                        )
+                    } finally {
+                        if (!keepPreview240) {
+                            prepared?.recycle()
+                            raw.recycleAll()
+                        }
+                    }
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1190,11 +1407,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 null
             }
             if (loaded != null) {
+                var published = false
                 if (_state.value.studioSession === placeholderSession) {
                     _studioLiveRatio.value = loaded.modeSafeRatio
-                    _state.update { st -> st.copy(studioSession = loaded) }
+                    _state.update { st ->
+                        if (st.studioSession === placeholderSession) {
+                            published = true
+                            st.copy(studioSession = loaded)
+                        } else {
+                            st
+                        }
+                    }
                 }
-            } else {
+                if (!published) {
+                    loaded.previewBundle?.recycleOwnedBitmaps()
+                    loaded.preparedLayers?.recycle()
+                    loaded.originalPreview240?.let { if (!it.isRecycled) it.recycle() }
+                }
+            } else if (_state.value.studioSession === placeholderSession) {
                 closeStudio()
                 postSnack("无法读取「${app.label}」图标资源")
             }
@@ -1236,15 +1466,252 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun persistChatSessionAsync(session: CloudChatSession) {
+    internal suspend fun awaitPendingHistoryWritesForTest() {
+        historyMutex.withLock { }
+    }
+
+    internal fun evictWarmChatSessionsForTest() {
+        cloudPreviewLoadJob?.cancel()
+        synchronized(warmChatSessions) {
+            warmChatSessions.clear()
+        }
+        _state.update { it.copy(cloudChatSession = null) }
+    }
+
+    private fun persistChatSessionOnIoLocked(session: CloudChatSession) {
         val pkg = session.app.packageName
-        enqueueHistoryWrite {
-            val saved = AiChatHistoryStore.saveSession(getApplication(), session)
-            _state.update { st ->
-                val nextPkgs = if (saved) st.aiHistoryPackages + pkg else st.aiHistoryPackages - pkg
-                if (nextPkgs == st.aiHistoryPackages) st else st.copy(aiHistoryPackages = nextPkgs)
+        val appCtx = getApplication<Application>()
+        val saved = AiChatHistoryStore.saveSession(appCtx, session)
+        val hasOnDisk = if (saved) true else AiChatHistoryStore.hasSavedSessionOnDisk(appCtx, pkg)
+        if (saved) {
+            synchronized(warmChatSessions) {
+                warmChatSessions[pkg]?.let { warm ->
+                    warmChatSessions[pkg] = AiChatHistoryStore.rebindSavedPayloadFiles(appCtx, warm)
+                }
             }
         }
+        _state.update { st ->
+            val nextPkgs = if (hasOnDisk) st.aiHistoryPackages + pkg else st.aiHistoryPackages - pkg
+            val reboundVisible = if (saved && st.cloudChatSession?.app?.packageName == pkg) {
+                AiChatHistoryStore.rebindSavedPayloadFiles(appCtx, st.cloudChatSession)
+            } else {
+                st.cloudChatSession
+            }
+            val reboundInFlight = if (saved && st.inFlightChatSessions.containsKey(pkg)) {
+                val curBg = st.inFlightChatSessions[pkg]!!
+                st.inFlightChatSessions + (pkg to AiChatHistoryStore.rebindSavedPayloadFiles(appCtx, curBg))
+            } else {
+                st.inFlightChatSessions
+            }
+            if (nextPkgs == st.aiHistoryPackages &&
+                reboundVisible === st.cloudChatSession &&
+                reboundInFlight === st.inFlightChatSessions
+            ) {
+                st
+            } else {
+                st.copy(
+                    aiHistoryPackages = nextPkgs,
+                    cloudChatSession = reboundVisible,
+                    inFlightChatSessions = reboundInFlight,
+                )
+            }
+        }
+    }
+
+    private fun persistChatSessionAsync(session: CloudChatSession) {
+        enqueueHistoryWrite {
+            persistChatSessionOnIoLocked(session)
+        }
+    }
+
+    private fun ensureArtPlusDraftLargeTiles(
+        draft: CloudModeDraft,
+        mode: IconTargetMode,
+    ): CloudModeDraft {
+        if (mode != IconTargetMode.ART_PLUS || draft.bundle.hasArtPlusLargeTiles || draft.rawBitmap.isRecycled) {
+            return draft
+        }
+        val cfg = _state.value.styleConfig.copy(artSafeRatio = draft.safeRatio)
+        val upgradedBundle = composer.composeFromCloudRedraw(
+            aiBitmap = draft.rawBitmap,
+            alreadyTransparentForeground = draft.transparentForeground,
+            targetMode = IconTargetMode.ART_PLUS,
+            baseBundle = null,
+            config = cfg,
+            artBgBitmap = draft.artBgBitmap,
+            multiRatioSlots = draft.multiRatioSlots,
+            includeLargeTiles = true,
+        )
+        return draft.copy(bundle = upgradedBundle)
+    }
+
+    private fun sessionNeedsArtPlusLargeTiles(session: CloudChatSession): Boolean {
+        for ((slot, draft) in session.slotDrafts) {
+            if (slot.mode == IconTargetMode.ART_PLUS && !draft.bundle.hasArtPlusLargeTiles && !draft.rawBitmap.isRecycled) {
+                return true
+            }
+        }
+        for (msg in session.messages) {
+            val snap = msg.snapshotDraft ?: continue
+            if (msg.mode == IconTargetMode.ART_PLUS && !snap.bundle.hasArtPlusLargeTiles && !snap.rawBitmap.isRecycled) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun hydrateSessionArtPlusDraftsSync(
+        session: CloudChatSession,
+    ): Pair<CloudChatSession, List<GeneratedStudioBundle>> {
+        if (!sessionNeedsArtPlusLargeTiles(session)) return session to emptyList()
+        val upgradedByOld = IdentityHashMap<CloudModeDraft, CloudModeDraft>()
+        val obsoleteBundles = ArrayList<GeneratedStudioBundle>()
+        fun upgrade(d: CloudModeDraft, mode: IconTargetMode): CloudModeDraft {
+            if (mode != IconTargetMode.ART_PLUS || d.bundle.hasArtPlusLargeTiles || d.rawBitmap.isRecycled) {
+                return d
+            }
+            upgradedByOld[d]?.let { return it }
+            val next = ensureArtPlusDraftLargeTiles(d, mode)
+            if (next !== d) {
+                upgradedByOld[d] = next
+                obsoleteBundles.add(d.bundle)
+            }
+            return next
+        }
+        var changed = false
+        val nextSlotDrafts = HashMap<ChatSlotKey, CloudModeDraft>(session.slotDrafts.size)
+        for ((slot, d) in session.slotDrafts) {
+            val up = upgrade(d, slot.mode)
+            if (up !== d) changed = true
+            nextSlotDrafts[slot] = up
+        }
+        val nextMessages = session.messages.map { msg ->
+            val snap = msg.snapshotDraft
+            if (snap != null && msg.mode == IconTargetMode.ART_PLUS) {
+                val up = upgrade(snap, msg.mode)
+                if (up !== snap) {
+                    changed = true
+                    msg.copy(snapshotDraft = up)
+                } else {
+                    msg
+                }
+            } else {
+                msg
+            }
+        }
+        return if (changed) {
+            session.copy(slotDrafts = nextSlotDrafts, messages = nextMessages) to obsoleteBundles
+        } else {
+            session to emptyList()
+        }
+    }
+
+    private suspend fun hydrateAllCachedArtPlusDraftsForRoot() = withContext(Dispatchers.Default) {
+        val warmSnapshots = synchronized(warmChatSessions) { warmChatSessions.toMap() }
+        for ((pkg, warm) in warmSnapshots) {
+            if (!sessionNeedsArtPlusLargeTiles(warm)) continue
+            val (hydrated, obsolete) = hydrateSessionArtPlusDraftsSync(warm)
+            var replaced = false
+            synchronized(warmChatSessions) {
+                if (warmChatSessions[pkg] === warm) {
+                    warmChatSessions[pkg] = hydrated
+                    replaced = true
+                }
+            }
+            if (replaced) {
+                obsolete.forEach { it.recycleOwnedBitmaps() }
+            } else if (hydrated !== warm) {
+                val keep = warm.slotDrafts.values.flatMap { it.bundle.allBitmaps() } +
+                    warm.messages.mapNotNull { it.snapshotDraft }.flatMap { it.bundle.allBitmaps() }
+                hydrated.slotDrafts.values.forEach { it.bundle.recycleOwnedBitmaps(preserve = keep) }
+            }
+        }
+
+        val snapState = _state.value
+        val vis = snapState.cloudChatSession
+        if (vis != null && sessionNeedsArtPlusLargeTiles(vis)) {
+            val (hydratedVis, obsoleteVis) = hydrateSessionArtPlusDraftsSync(vis)
+            if (hydratedVis !== vis) {
+                var applied = false
+                _state.update { st ->
+                    val cur = st.cloudChatSession
+                    if (cur === vis) {
+                        applied = true
+                        st.copy(cloudChatSession = hydratedVis)
+                    } else {
+                        st
+                    }
+                }
+                if (applied) {
+                    obsoleteVis.forEach { it.recycleOwnedBitmaps() }
+                } else {
+                    val keep = vis.slotDrafts.values.flatMap { it.bundle.allBitmaps() } +
+                        vis.messages.mapNotNull { it.snapshotDraft }.flatMap { it.bundle.allBitmaps() }
+                    hydratedVis.slotDrafts.values.forEach { it.bundle.recycleOwnedBitmaps(preserve = keep) }
+                }
+            }
+        }
+
+        for ((pkg, bg) in snapState.inFlightChatSessions) {
+            if (!sessionNeedsArtPlusLargeTiles(bg)) continue
+            val (hydratedBg, obsoleteBg) = hydrateSessionArtPlusDraftsSync(bg)
+            if (hydratedBg !== bg) {
+                var applied = false
+                _state.update { st ->
+                    if (st.inFlightChatSessions[pkg] === bg) {
+                        applied = true
+                        st.copy(inFlightChatSessions = st.inFlightChatSessions + (pkg to hydratedBg))
+                    } else {
+                        st
+                    }
+                }
+                if (applied) {
+                    obsoleteBg.forEach { it.recycleOwnedBitmaps() }
+                } else {
+                    val keep = bg.slotDrafts.values.flatMap { it.bundle.allBitmaps() } +
+                        bg.messages.mapNotNull { it.snapshotDraft }.flatMap { it.bundle.allBitmaps() }
+                    hydratedBg.slotDrafts.values.forEach { it.bundle.recycleOwnedBitmaps(preserve = keep) }
+                }
+            }
+        }
+    }
+
+    internal fun setStudioSessionForTest(session: StudioSession?) {
+        _state.update { it.copy(studioSession = session) }
+        if (session != null) {
+            _studioLiveRatio.value = session.modeSafeRatio
+        }
+    }
+
+    internal fun setCloudChatSessionForTest(session: CloudChatSession?) {
+        _state.update { it.copy(cloudChatSession = session) }
+        if (session != null) {
+            _cloudLiveRatio.value = session.safeRatioFor(_state.value.aiRedrawBackend, session.targetMode)
+        }
+    }
+
+    internal fun setInstalledPackStateForTest(
+        installed: InstalledPackStatus,
+        staged: StagedByMode,
+        pending: StagedByMode,
+    ) {
+        _state.update {
+            it.copy(
+                installedPackStatus = installed,
+                packStagedByMode = staged,
+                packPendingByMode = pending,
+            )
+        }
+    }
+
+    internal suspend fun applyNormalPackImportSummaryForTest(
+        summary: io.github.zopulus.cosicons.core.NormalPackImportSummary,
+    ) {
+        applyNormalPackImportSummaryAndInstall(summary)
+    }
+
+    internal fun clearForTest() {
+        onCleared()
     }
 
     private fun stashCloudSession(old: CloudChatSession) {
@@ -1254,6 +1721,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             pendingAttachments = emptyList(),
             sendingSlots = emptySet(),
             isApplying = false,
+            isReverting = false,
             isRestoringHistory = false,
             pendingInputRestore = null,
         )
@@ -1301,19 +1769,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val s = snapState.studioSession ?: return
         val isCustom = if (snapState.workMode == WorkMode.NORMAL) s.hasCustomImage else s.customModeEnabled
         if (isCustom) {
+            customPreviewJob?.cancel()
             val committedScale = _studioLiveRatio.value.coerceIn(0.50f, 1.20f)
             val aiBase = s.aiBaseBundle ?: s.previewBundle ?: return
             val customTiles = s.customTiles
-            if (customTiles.isEmpty()) {
+            if (customTiles.isEmpty() || abs(committedScale - s.renderedCustomScale) < 0.002f) {
                 _state.update { st ->
                     val cur = st.studioSession ?: return@update st
-                    st.copy(studioSession = cur.copy(customScale = committedScale, renderedCustomScale = committedScale))
+                    st.copy(studioSession = cur.copy(customScale = committedScale, renderedCustomScale = if (customTiles.isEmpty()) committedScale else cur.renderedCustomScale))
                 }
                 return
             }
             val mode = s.targetMode
             val darkBg = snapState.styleConfig.darkBgColor
-            customPreviewJob?.cancel()
+            _state.update { st ->
+                val cur = st.studioSession ?: return@update st
+                st.copy(studioSession = cur.copy(customScale = committedScale))
+            }
             customPreviewJob = viewModelScope.launch {
                 val nextBundle = try {
                     withContext(Dispatchers.Default) {
@@ -1331,9 +1803,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     AppDiagnosticLogger.warn("StudioCustom", "缩放自定义图片失败", t)
                     return@launch
                 }
+                var accepted = false
                 _state.update { st ->
                     val cur = st.studioSession ?: return@update st
                     if (cur.preparedLayers !== s.preparedLayers || cur.customTiles !== customTiles) return@update st
+                    if (abs(cur.customScale - committedScale) >= 0.002f) return@update st
+                    accepted = true
                     st.copy(
                         studioSession = cur.copy(
                             previewBundle = nextBundle,
@@ -1341,6 +1816,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             renderedCustomScale = committedScale,
                         ),
                     )
+                }
+                if (!accepted) {
+                    val keep = _state.value.studioSession?.let {
+                        it.previewBundle?.allBitmaps().orEmpty() +
+                            it.aiBaseBundle?.allBitmaps().orEmpty() +
+                            it.preparedLayers?.plateBitmaps().orEmpty()
+                    }.orEmpty()
+                    nextBundle.recycleOwnedBitmaps(preserve = keep)
                 }
             }
             return
@@ -1351,12 +1834,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val cur = st.studioSession ?: return@update st
             st.copy(studioSession = cur.copy(modeSafeRatio = committed))
         }
+        if (abs(committed - s.renderedAtRatio) < 0.002f && s.brandTintWhite == s.renderedBrandTintWhite) {
+            val curTick = studioParamTicks.value
+            if (curTick == null || (curTick.sessionAppPkg == s.app.packageName && curTick.targetMode == s.targetMode)) {
+                studioParamTicks.value = null
+            }
+            return
+        }
         studioParamTicks.value = StudioParamTick(
             sessionAppPkg = s.app.packageName,
+            targetMode = s.targetMode,
             safeRatio = committed,
             brandTintWhite = s.brandTintWhite,
             prepared = s.preparedLayers ?: return,
-            seq = tickSeq++,
+            includeLargeTiles = snapState.workMode == WorkMode.ROOT,
+            seq = tickSeq.incrementAndGet(),
         )
     }
 
@@ -1364,7 +1856,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         newSafeRatio: Float = _studioLiveRatio.value,
         newBrandTintWhite: Boolean = _state.value.studioSession?.brandTintWhite ?: true,
     ) {
-        val current = _state.value.studioSession ?: return
+        val snapState = _state.value
+        val current = snapState.studioSession ?: return
         val clamped = newSafeRatio.coerceIn(0.50f, 1.10f)
         _studioLiveRatio.value = clamped
         _state.update { st ->
@@ -1373,16 +1866,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         studioParamTicks.value = StudioParamTick(
             sessionAppPkg = current.app.packageName,
+            targetMode = current.targetMode,
             safeRatio = clamped,
             brandTintWhite = newBrandTintWhite,
             prepared = current.preparedLayers ?: return,
-            seq = tickSeq++,
+            includeLargeTiles = snapState.workMode == WorkMode.ROOT,
+            seq = tickSeq.incrementAndGet(),
         )
     }
 
-    private fun decodeCustomImageFromUri(uri: Uri, maxEdge: Int = 1536): Bitmap? {
-        val cr = getApplication<Application>().contentResolver
-        return SafeBitmaps.decodeStream({ cr.openInputStream(uri) }, maxEdge = maxEdge)
+    private suspend fun decodeCustomImageFromUri(uri: Uri, maxEdge: Int = 1536): Bitmap? {
+        return SafeBitmaps.decodeUri(getApplication(), uri, maxEdge = maxEdge)
     }
 
     fun openStudioCropFromUri(slot: CustomTileSlot, uri: Uri) {
@@ -1390,11 +1884,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (current.isBusy || current.isGenerating) return
         cropLoadJob?.cancel()
         cropLoadJob = viewModelScope.launch {
-            val decoded = withContext(Dispatchers.IO) {
-                runCatching { decodeCustomImageFromUri(uri, maxEdge = 1536) }.getOrNull()
+            val decoded = try {
+                decodeCustomImageFromUri(uri, maxEdge = 1536)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
             }
             if (decoded == null) {
-                postSnack("无法解析所选图片")
+                val readable = withContext(Dispatchers.IO) {
+                    runCatching { SafeBitmaps.canOpenUri(getApplication(), uri) }.getOrDefault(true)
+                }
+                postSnack(
+                    if (!readable) "无法读取所选图片，若在云相册或网盘中请先下载到本地"
+                    else "无法解析所选图片"
+                )
                 return@launch
             }
             _state.update { st ->
@@ -1407,15 +1911,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelStudioCrop() {
         cropLoadJob?.cancel()
+        if (_state.value.studioSession?.isApplyingCrop == true) {
+            customPreviewJob?.cancel()
+        }
         _state.update { st ->
             val cur = st.studioSession ?: return@update st
-            st.copy(studioSession = cur.copy(pendingCrop = null))
+            st.copy(studioSession = cur.copy(pendingCrop = null, isApplyingCrop = false))
         }
     }
 
     fun confirmStudioCrop(slot: CustomTileSlot, croppedBitmap: Bitmap) {
         val snapState = _state.value
         val current = snapState.studioSession ?: return
+        if (current.isApplyingCrop) return
         val crop = current.pendingCrop?.takeIf { it.slot == slot } ?: return
         val aiBase = current.aiBaseBundle ?: current.previewBundle ?: return
         val mode = current.targetMode
@@ -1424,12 +1932,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val safeCropped = SafeBitmaps.ensureSoftwareArgb(croppedBitmap, recycleInputIfConverted = false)
         val nextTiles = current.customTiles + (slot to safeCropped)
         val darkBg = snapState.styleConfig.darkBgColor
-        _studioLiveRatio.value = nextScale
+
+        _state.update { st ->
+            val cur = st.studioSession ?: return@update st
+            if (cur.pendingCrop !== crop) st else st.copy(studioSession = cur.copy(isApplyingCrop = true))
+        }
 
         customPreviewJob?.cancel()
         customPreviewJob = viewModelScope.launch {
             val nextBundle = try {
                 withContext(Dispatchers.Default) {
+                    testCropApplyHook?.invoke()
                     composer.applyDirectCustomTiles(
                         baseBundle = aiBase,
                         mode = mode,
@@ -1439,12 +1952,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             } catch (ce: CancellationException) {
+                _state.update { st ->
+                    val cur = st.studioSession ?: return@update st
+                    if (cur.pendingCrop === crop && cur.isApplyingCrop) {
+                        st.copy(studioSession = cur.copy(isApplyingCrop = false))
+                    } else {
+                        st
+                    }
+                }
                 throw ce
             } catch (t: Throwable) {
                 AppDiagnosticLogger.warn("StudioCustom", "应用裁剪图片失败 slot=${slot.name}", t)
+                _state.update { st ->
+                    val cur = st.studioSession ?: return@update st
+                    if (cur.pendingCrop === crop) {
+                        st.copy(studioSession = cur.copy(isApplyingCrop = false))
+                    } else {
+                        st
+                    }
+                }
                 postSnack("处理所选图片失败")
                 return@launch
             }
+            _studioLiveRatio.value = nextScale
             _state.update { st ->
                 val cur = st.studioSession
                 if (cur != null && cur.pendingCrop === crop && cur.customTiles === current.customTiles) {
@@ -1455,6 +1985,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             customScale = nextScale,
                             renderedCustomScale = nextScale,
                             pendingCrop = null,
+                            isApplyingCrop = false,
                         ),
                     )
                 } else {
@@ -1526,6 +2057,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun saveStudioToPackInternal(installNow: Boolean) {
         val current = _state.value.studioSession ?: return
+        if (current.isBusy || current.isGenerating) return
         val prepared = current.preparedLayers ?: return
         val aiBase = current.aiBaseBundle ?: current.previewBundle ?: return
         val useDirectCustom = current.hasCustomImage
@@ -1560,6 +2092,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             baseBundle = aiBase,
                             mode = mode,
                             config = finalCfg,
+                            includeLargeTiles = false,
                         )
                     }
                 }
@@ -1574,10 +2107,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     mode = mode,
                     safeRatio = if (useDirectCustom) null else effectiveRatio,
                     brandTintWhite = if (useDirectCustom) null else current.brandTintWhite,
-                    customArtwork = useDirectCustom,
                 )
                 val nextPackStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-                val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+                val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
                 closeStudio()
                 _state.update {
                     it.copy(
@@ -1586,9 +2118,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 if (installNow) {
-                    runWithInstallPermission {
-                        buildAndInstallPackForMode(mode)
-                    }
+                    mainHandler.post { buildAndInstallPackForMode(mode) }
                 } else {
                     postSnack("已将「${current.app.label}」加入${mode.shortTitle}图标包（共 ${nextPackStaged.forMode(mode).size} 项）")
                 }
@@ -1602,6 +2132,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun applyStudioToSystem() {
         val current = _state.value.studioSession ?: return
+        if (current.isBusy || current.isGenerating) return
         val prepared = current.preparedLayers ?: return
         val aiBase = current.aiBaseBundle ?: current.previewBundle ?: return
         val useDirectCustom = current.customModeEnabled && current.hasCustomImage
@@ -1679,6 +2210,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun stageStudioCurrentMode() {
         val current = _state.value.studioSession ?: return
+        if (current.isBusy || current.isGenerating) return
         val prepared = current.preparedLayers ?: return
         val aiBase = current.aiBaseBundle ?: current.previewBundle ?: return
         val useDirectCustom = current.customModeEnabled && current.hasCustomImage
@@ -1759,7 +2291,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         cloudPreviewLoadJob?.cancel()
-        cloudRatioTicks.value = null
+        cancelCloudRatioJobsForPackage(oldChat?.app?.packageName)
         val curBackend = snapBefore.aiRedrawBackend
 
         // Detach previous visible chat session without cancelling its background AI generation
@@ -1823,12 +2355,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 originalPreview = warm.originalPreview?.takeIf { !it.isRecycled } ?: cachedOrig,
                 sendingSlots = emptySet(),
                 isApplying = false,
+                isReverting = false,
                 isRestoringHistory = false,
                 pendingInputRestore = null,
             )
             val resolvedBack = resolvePreferredBackendForSession(restored, curBackend)
             _cloudLiveRatio.value = restored.safeRatioFor(resolvedBack, restored.targetMode, _state.value.safeRatioFor(restored.targetMode))
             _state.update { it.copy(aiRedrawBackend = resolvedBack, cloudChatSession = restored) }
+            if (_state.value.workMode == WorkMode.ROOT && sessionNeedsArtPlusLargeTiles(restored)) {
+                viewModelScope.launch { hydrateAllCachedArtPlusDraftsForRoot() }
+            }
             if (restored.originalPreview == null) {
                 cloudPreviewLoadJob = viewModelScope.launch {
                     val loadedBmp = getOrLoadAppIcon(app.packageName)
@@ -1868,6 +2404,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             originalPreview = loadedOrig,
                             composer = composer,
                             baseStyleConfig = _state.value.styleConfig,
+                            includeLargeTiles = _state.value.workMode == WorkMode.ROOT,
                         )
                     } }
                 } else {
@@ -1923,8 +2460,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * Detaches the visible chat UI while allowing any active AI conversation job to continue
      * running in the background so the user can browse other pages or apps freely.
      */
+    private fun hasActiveLocalAiJobs(): Boolean =
+        runningCloudChatJobs.entries.any { it.key.contains(":${AiRedrawBackend.LOCAL.name}_") && it.value.isInFlight() }
+
     fun closeCloudChat() {
-        cloudRatioTicks.value = null
+        cancelCloudRatioJobsForPackage(_state.value.cloudChatSession?.app?.packageName)
         cloudPreviewLoadJob?.cancel()
         var idleOld: CloudChatSession? = null
         _state.update { st ->
@@ -1942,6 +2482,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         idleOld?.let { stashCloudSession(it) }
+        if (!hasActiveLocalAiJobs()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                if (!hasActiveLocalAiJobs()) {
+                    LocalAiRedrawEngine.releaseRuntime()
+                }
+            }
+        }
     }
 
     fun switchCloudChatMode(mode: IconTargetMode) {
@@ -1976,6 +2523,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 },
                 onFailure = { e ->
+                    if (e is CancellationException) throw e
                     postSnack(e.message ?: "无法读取所选附件")
                 },
             )
@@ -2006,18 +2554,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val cur = st.cloudChatSession ?: return@update st
             st.copy(cloudChatSession = cur.copy(slotSafeRatios = cur.slotSafeRatios + (slot to committed)))
         }
-        cloudRatioTicks.value = CloudRatioTick(
-            sessionAppPkg = s.app.packageName,
-            slot = slot,
-            draft = s.slotDrafts[slot] ?: return,
-            safeRatio = committed,
-            seq = tickSeq++,
+        val draft = s.slotDrafts[slot] ?: return
+        val slotJobKey = jobKeyFor(s.app.packageName, slot)
+        if (abs(committed - draft.safeRatio) < 0.002f) {
+            runningCloudRatioJobs.remove(slotJobKey)?.cancel()
+            return
+        }
+        launchCloudRatioRecompose(
+            CloudRatioTick(
+                sessionAppPkg = s.app.packageName,
+                slot = slot,
+                draft = draft,
+                safeRatio = committed,
+                seq = tickSeq.incrementAndGet(),
+            ),
         )
     }
 
     fun adoptCloudSnapshot(msg: CloudChatMessage) {
         val snapDraft = msg.snapshotDraft ?: return
         val slot = ChatSlotKey(msg.backend, msg.mode)
+        _state.value.cloudChatSession?.let { s ->
+            runningCloudRatioJobs.remove(jobKeyFor(s.app.packageName, slot))?.cancel()
+        }
         _cloudLiveRatio.value = snapDraft.safeRatio
         var updatedSession: CloudChatSession? = null
         _state.update { st ->
@@ -2034,6 +2593,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         updatedSession?.let { persistChatSessionAsync(it) }
+        if (_state.value.workMode == WorkMode.ROOT && msg.mode == IconTargetMode.ART_PLUS && !snapDraft.bundle.hasArtPlusLargeTiles) {
+            viewModelScope.launch { hydrateAllCachedArtPlusDraftsForRoot() }
+        }
     }
 
     fun consumeCloudInputRestore() {
@@ -2068,83 +2630,163 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun revertCloudChatMessage(userMsgId: Long) {
         val cur = _state.value.cloudChatSession ?: return
-        val targetMsg = cur.messages.firstOrNull { it.id == userMsgId && it.isUser } ?: return
+        if (cur.isApplying || cur.isReverting) return
+        val initialTarget = cur.messages.firstOrNull { it.id == userMsgId && it.isUser } ?: return
         val pkg = cur.app.packageName
-        val slot = ChatSlotKey(targetMsg.backend, targetMsg.mode)
-        runningCloudChatJobs.remove(jobKeyFor(pkg, slot))?.cancel()
-        syncKeepAliveService()
 
-        val remainingMessages = cur.messages.filterNot {
-            it.backend == targetMsg.backend &&
-                it.mode == targetMsg.mode &&
-                it.id >= targetMsg.id
-        }
-        val restoredAttachments = targetMsg.attachments.map { att ->
-            val copiedThumb = att.previewBitmap?.let { bmp ->
-                if (!bmp.isRecycled) runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() else null
-            }
-            att.copy(
-                id = nextMsgId.incrementAndGet(),
-                previewBitmap = copiedThumb,
-            )
-        }
-
-        val cfg = _state.value.styleConfig
-        val rebuiltDrafts = HashMap(cur.slotDrafts)
-        val rebuiltRatios = HashMap(cur.slotSafeRatios)
-        val curSlotDraft = cur.slotDrafts[slot]
-        val stillInRemaining = curSlotDraft != null && remainingMessages.any { msg ->
-            val snap = msg.snapshotDraft
-            msg.backend == slot.backend &&
-                msg.mode == slot.mode &&
-                snap != null &&
-                (snap === curSlotDraft || snap.rawBitmap === curSlotDraft.rawBitmap)
-        }
-        if (!stillInRemaining) {
-            val fallbackSnap = remainingMessages.lastOrNull {
-                it.backend == slot.backend && it.mode == slot.mode && it.snapshotDraft != null
-            }?.snapshotDraft
-            if (fallbackSnap != null) {
-                rebuiltDrafts[slot] = fallbackSnap
-                rebuiltRatios[slot] = fallbackSnap.safeRatio
+        _state.update { st ->
+            val s = st.cloudChatSession
+            if (s != null && s.app.packageName == pkg && !s.isReverting) {
+                st.copy(cloudChatSession = s.copy(isReverting = true))
             } else {
-                rebuiltDrafts.remove(slot)
-                rebuiltRatios[slot] = when (slot.mode) {
-                    IconTargetMode.DARK -> cfg.darkSafeRatio
-                    IconTargetMode.ART_PLUS -> cfg.artSafeRatio
-                    IconTargetMode.MONET -> cfg.monetSafeRatio
+                st
+            }
+        }
+
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            historyMutex.withLock {
+                withContext(Dispatchers.IO) {
+                    val snapBeforeCopy = _state.value.cloudChatSession
+                    val targetMsg = snapBeforeCopy
+                        ?.takeIf { it.app.packageName == pkg }
+                        ?.messages
+                        ?.firstOrNull { it.id == userMsgId && it.isUser }
+                        ?: initialTarget.takeIf { snapBeforeCopy?.app?.packageName == pkg }
+                    if (targetMsg == null) {
+                        _state.update { st ->
+                            val s = st.cloudChatSession
+                            if (s != null && s.app.packageName == pkg && s.isReverting) {
+                                st.copy(cloudChatSession = s.copy(isReverting = false))
+                            } else {
+                                st
+                            }
+                        }
+                        return@withContext
+                    }
+
+                    val appCtx = getApplication<Application>()
+                    val restoredAttachments = try {
+                        CloudAiRedrawEngine.restageAttachmentsForPending(
+                            context = appCtx,
+                            attachments = targetMsg.attachments.takeLast(6),
+                            nextIdProvider = { nextMsgId.incrementAndGet() },
+                        )
+                    } catch (ce: CancellationException) {
+                        _state.update { st ->
+                            val s = st.cloudChatSession
+                            if (s != null && s.app.packageName == pkg && s.isReverting) {
+                                st.copy(cloudChatSession = s.copy(isReverting = false))
+                            } else {
+                                st
+                            }
+                        }
+                        throw ce
+                    } catch (t: Throwable) {
+                        AppDiagnosticLogger.warn("AiRevert", "撤回消息复制附件失败 pkg=$pkg, msgId=$userMsgId", t)
+                        _state.update { st ->
+                            val s = st.cloudChatSession
+                            if (s != null && s.app.packageName == pkg && s.isReverting) {
+                                st.copy(cloudChatSession = s.copy(isReverting = false))
+                            } else {
+                                st
+                            }
+                        }
+                        postSnack("撤回失败：无法读取或暂存历史附件")
+                        return@withContext
+                    }
+
+                    val slot = ChatSlotKey(targetMsg.backend, targetMsg.mode)
+                    var committedSession: CloudChatSession? = null
+                    var committedRatio: Float? = null
+                    _state.update { st ->
+                        val active = st.cloudChatSession
+                        if (active == null || active.app.packageName != pkg ||
+                            active.messages.none { it.id == userMsgId && it.isUser }
+                        ) {
+                            return@update st
+                        }
+                        val remainingMessages = active.messages.filterNot {
+                            it.backend == targetMsg.backend &&
+                                it.mode == targetMsg.mode &&
+                                it.id >= targetMsg.id
+                        }
+                        val cfg = st.styleConfig
+                        val rebuiltDrafts = HashMap(active.slotDrafts)
+                        val rebuiltRatios = HashMap(active.slotSafeRatios)
+                        val curSlotDraft = active.slotDrafts[slot]
+                        val stillInRemaining = curSlotDraft != null && remainingMessages.any { msg ->
+                            val snap = msg.snapshotDraft
+                            msg.backend == slot.backend &&
+                                msg.mode == slot.mode &&
+                                snap != null &&
+                                (snap === curSlotDraft || snap.rawBitmap === curSlotDraft.rawBitmap)
+                        }
+                        if (!stillInRemaining) {
+                            val fallbackSnap = remainingMessages.lastOrNull {
+                                it.backend == slot.backend && it.mode == slot.mode && it.snapshotDraft != null
+                            }?.snapshotDraft
+                            if (fallbackSnap != null) {
+                                rebuiltDrafts[slot] = fallbackSnap
+                                rebuiltRatios[slot] = fallbackSnap.safeRatio
+                            } else {
+                                rebuiltDrafts.remove(slot)
+                                rebuiltRatios[slot] = when (slot.mode) {
+                                    IconTargetMode.DARK -> cfg.darkSafeRatio
+                                    IconTargetMode.ART_PLUS -> cfg.artSafeRatio
+                                    IconTargetMode.MONET -> cfg.monetSafeRatio
+                                }
+                            }
+                        }
+
+                        val nextSending = active.sendingSlots - slot
+                        val nextSession = active.copy(
+                            targetMode = targetMsg.mode,
+                            slotDrafts = rebuiltDrafts,
+                            slotSafeRatios = rebuiltRatios,
+                            sendingSlots = nextSending,
+                            slotErrors = active.slotErrors - slot,
+                            pendingAttachments = restoredAttachments,
+                            messages = remainingMessages,
+                            isReverting = false,
+                            pendingInputRestore = nextMsgId.incrementAndGet() to targetMsg.text,
+                        )
+                        committedSession = nextSession
+                        committedRatio = nextSession.safeRatioFor(
+                            targetMsg.backend,
+                            targetMsg.mode,
+                            st.safeRatioFor(targetMsg.mode),
+                        )
+                        st.copy(
+                            aiRedrawBackend = targetMsg.backend,
+                            cloudChatSession = nextSession,
+                            inFlightChatSessions = if (nextSending.isEmpty()) st.inFlightChatSessions - pkg else st.inFlightChatSessions,
+                        )
+                    }
+
+                    val finalSession = committedSession
+                    if (finalSession == null) {
+                        for (att in restoredAttachments) {
+                            att.payloadFile?.let { runCatching { it.delete() } }
+                            att.previewBitmap?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+                        }
+                        return@withContext
+                    }
+
+                    runningCloudRatioJobs.remove(jobKeyFor(pkg, slot))?.cancel()
+                    runningCloudChatJobs.remove(jobKeyFor(pkg, slot))?.cancel()
+                    syncKeepAliveService()
+                    committedRatio?.let { _cloudLiveRatio.value = it }
+                    persistChatSessionOnIoLocked(finalSession)
                 }
             }
         }
-
-        val nextSending = cur.sendingSlots - slot
-        val nextSession = cur.copy(
-            targetMode = targetMsg.mode,
-            slotDrafts = rebuiltDrafts,
-            slotSafeRatios = rebuiltRatios,
-            sendingSlots = nextSending,
-            slotErrors = cur.slotErrors - slot,
-            pendingAttachments = restoredAttachments.takeLast(6),
-            messages = remainingMessages,
-            pendingInputRestore = nextMsgId.incrementAndGet() to targetMsg.text,
-        )
-
-        _cloudLiveRatio.value = nextSession.safeRatioFor(targetMsg.backend, targetMsg.mode, _state.value.safeRatioFor(targetMsg.mode))
-        _state.update {
-            it.copy(
-                aiRedrawBackend = targetMsg.backend,
-                cloudChatSession = nextSession,
-                inFlightChatSessions = if (nextSending.isEmpty()) it.inFlightChatSessions - pkg else it.inFlightChatSessions,
-            )
-        }
-        persistChatSessionAsync(nextSession)
     }
 
     fun clearCurrentCloudChatHistory() {
         cloudPreviewLoadJob?.cancel()
-        cloudRatioTicks.value = null
         val old = _state.value.cloudChatSession ?: return
         val pkg = old.app.packageName
+        cancelCloudRatioJobsForPackage(pkg)
         cancelJobsForPackage(pkg)
         val cfg = _state.value.styleConfig
         synchronized(warmChatSessions) {
@@ -2173,7 +2815,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearAllAiChatHistory() {
         cloudPreviewLoadJob?.cancel()
-        cloudRatioTicks.value = null
+        cancelCloudRatioJobsForPackage(null)
         runningCloudChatJobs.values.forEach { it.cancel() }
         runningCloudChatJobs.clear()
         syncKeepAliveService()
@@ -2286,6 +2928,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun sendCloudChatMessage(userText: String) {
+        ensureAiStateHydrated()
         val current = _state.value.cloudChatSession ?: return
         val backend = _state.value.aiRedrawBackend
         val mode = current.targetMode
@@ -2357,7 +3000,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val pkg = current.app.packageName
         val appLabel = current.app.label
         val jobKey = jobKeyFor(pkg, slot)
-        if (runningCloudChatJobs[jobKey]?.isActive == true) return
+        if (runningCloudChatJobs[jobKey]?.isInFlight() == true) return
 
         var sentSnapshot: CloudChatSession? = null
         _state.update { st ->
@@ -2387,8 +3030,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             history = historyBefore,
                             userInstruction = promptDisplay,
                             currentAttachments = currentAtts,
-                            baseBundle = null,
                             styleConfig = styleCfg,
+                            includeLargeTiles = includeLargeTiles,
                         )
                     } else {
                         CloudAiRedrawEngine.chatRedrawForMode(
@@ -2402,7 +3045,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             history = historyBefore,
                             userInstruction = promptDisplay,
                             currentAttachments = currentAtts,
-                            baseBundle = null,
                             aiConfig = aiCfg,
                             styleConfig = styleCfg,
                             includeLargeTiles = includeLargeTiles,
@@ -2410,7 +3052,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     }
                 }.fold(
-                    onSuccess = { res ->
+                    onSuccess = { rawRes ->
+                        val res = if (_state.value.workMode == WorkMode.ROOT &&
+                            mode == IconTargetMode.ART_PLUS &&
+                            !rawRes.bundle.hasArtPlusLargeTiles &&
+                            !rawRes.rawBitmap.isRecycled
+                        ) {
+                            val fullBundle = withContext(Dispatchers.Default) {
+                                composer.composeFromCloudRedraw(
+                                    aiBitmap = rawRes.rawBitmap,
+                                    alreadyTransparentForeground = rawRes.transparentForeground,
+                                    targetMode = mode,
+                                    baseBundle = null,
+                                    config = styleCfg,
+                                    artBgBitmap = rawRes.artBgBitmap,
+                                    multiRatioSlots = rawRes.multiRatioSlots,
+                                    includeLargeTiles = true,
+                                )
+                            }
+                            rawRes.bundle.recycleOwnedBitmaps()
+                            rawRes.copy(bundle = fullBundle)
+                        } else {
+                            rawRes
+                        }
                         var visibleSavedSession: CloudChatSession? = null
                         var bgCompletedToStash: CloudChatSession? = null
                         var bgPartialPersist: CloudChatSession? = null
@@ -2533,6 +3197,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun toggleCloudTileSelection(tileSlot: CustomTileSlot) {
+        var persisted: CloudChatSession? = null
         _state.update { st ->
             val cur = st.cloudChatSession ?: return@update st
             val key = ChatSlotKey(st.aiRedrawBackend, cur.targetMode)
@@ -2543,8 +3208,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 cur.selectedSlots + (key to nextSet)
             }
-            st.copy(cloudChatSession = cur.copy(selectedSlots = nextMap))
+            val next = cur.copy(selectedSlots = nextMap)
+            if (next.messages.isNotEmpty() || next.slotDrafts.isNotEmpty() || next.slotErrors.isNotEmpty()) {
+                persisted = next
+            }
+            st.copy(cloudChatSession = next)
         }
+        persisted?.let { persistChatSessionAsync(it) }
     }
 
     private fun modePrimaryMarkerName(mode: IconTargetMode): String = when (mode) {
@@ -2579,7 +3249,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        if (preferPullFromDevice && RootDeployer.pullExistingModeFilesFromDevice(pkg, mode, targetDir)) {
+        if (preferPullFromDevice && RootDeployer.pullExistingModeFilesFromDevice(appCtx, pkg, mode, targetDir)) {
             return
         }
 
@@ -2603,6 +3273,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun applyCloudChatCurrentMode() {
         val snap = _state.value
         val current = snap.cloudChatSession ?: return
+        if (current.isApplying) return
         val mode = current.targetMode
         val backend = snap.aiRedrawBackend
         val draft = current.draftFor(backend, mode) ?: return
@@ -2618,20 +3289,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val appCtx = getApplication<Application>()
                 val pkg = current.app.packageName
                 val outDir = File(generatedRoot, pkg)
+                val slotKey = ChatSlotKey(backend, mode)
+                val readyDraft = withContext(Dispatchers.Default) {
+                    ensureArtPlusDraftLargeTiles(draft, mode)
+                }
+                if (readyDraft !== draft) {
+                    var replacedOld = false
+                    _state.update { st ->
+                        val s = st.cloudChatSession ?: return@update st
+                        if (s.app.packageName != pkg || s.slotDrafts[slotKey] !== draft) return@update st
+                        replacedOld = true
+                        val syncedMsgs = s.messages.map { m ->
+                            if (m.snapshotDraft === draft) m.copy(snapshotDraft = readyDraft) else m
+                        }
+                        st.copy(cloudChatSession = s.copy(slotDrafts = s.slotDrafts + (slotKey to readyDraft), messages = syncedMsgs))
+                    }
+                    if (replacedOld) draft.bundle.recycleOwnedBitmaps()
+                }
 
                 val onlyNames: Set<String>? = if (isPartialSlots) {
-                    val hasOnDevice = RootDeployer.hasDeployedModeOnDevice(pkg, mode)
+                    val hasOnDevice = RootDeployer.hasDeployedModeOnDevice(appCtx, pkg, mode)
                     if (hasOnDevice) {
-                        draft.bundle.writeSelectedSlotsToDirectory(outDir, mode, selected)
+                        readyDraft.bundle.writeSelectedSlotsToDirectory(outDir, mode, selected)
                         GeneratedStudioBundle.slotFileNames(mode, selected)
                     } else {
                         ensureBaseModeFilesInDir(appCtx, pkg, mode, outDir, preferPullFromDevice = false)
-                        draft.bundle.writeSelectedSlotsToDirectory(outDir, mode, selected)
+                        readyDraft.bundle.writeSelectedSlotsToDirectory(outDir, mode, selected)
                         null
                     }
                 } else {
-                    draft.bundle.writeModeToDirectory(outDir, mode)
+                    readyDraft.bundle.writeModeToDirectory(outDir, mode)
                     null
+                }
+                if (readyDraft !== draft && _state.value.cloudChatSession?.slotDrafts?.get(slotKey) !== readyDraft) {
+                    readyDraft.bundle.recycleOwnedBitmaps()
                 }
 
                 val res = RootDeployer.deployModePackages(
@@ -2669,6 +3360,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun stageCloudChatCurrentMode() {
         val snap = _state.value
         val current = snap.cloudChatSession ?: return
+        if (current.isApplying) return
         val mode = current.targetMode
         val backend = snap.aiRedrawBackend
         val draft = current.draftFor(backend, mode) ?: return
@@ -2677,25 +3369,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val selectedLabel = CustomTileSlot.entries.filter { it in selected }.joinToString("、") { it.label }
 
         viewModelScope.launch(Dispatchers.IO) {
-            val appCtx = getApplication<Application>()
-            val pkg = current.app.packageName
-            val stageRoot = RootDeployer.moduleStageRoot(appCtx)
-            val stageDir = File(stageRoot, pkg)
-            if (isPartialSlots) {
-                ensureBaseModeFilesInDir(appCtx, pkg, mode, stageDir, preferPullFromDevice = true)
-                draft.bundle.writeSelectedSlotsToDirectory(stageDir, mode, selected)
-            } else {
-                draft.bundle.writeModeToDirectory(stageDir, mode)
+            _state.update { st ->
+                st.copy(cloudChatSession = st.cloudChatSession?.copy(isApplying = true))
             }
-            RootDeployer.saveStagedMeta(appCtx, pkg, mode, draft.safeRatio, null)
-            val nextStaged = RootDeployer.scanModuleStage(appCtx)
-            _state.update { it.copy(stagedByMode = nextStaged) }
-            val msg = if (isPartialSlots) {
-                "已替换「${current.app.label}」${mode.shortTitle}（$selectedLabel）加入待打包（共 ${nextStaged.allPackages.size} 项）"
-            } else {
-                "已将「${current.app.label}」${mode.title}加入待打包（共 ${nextStaged.allPackages.size} 项）"
+            try {
+                val appCtx = getApplication<Application>()
+                val pkg = current.app.packageName
+                val stageRoot = RootDeployer.moduleStageRoot(appCtx)
+                val stageDir = File(stageRoot, pkg)
+                val slotKey = ChatSlotKey(backend, mode)
+                val readyDraft = withContext(Dispatchers.Default) {
+                    ensureArtPlusDraftLargeTiles(draft, mode)
+                }
+                if (readyDraft !== draft) {
+                    var replacedOld = false
+                    _state.update { st ->
+                        val s = st.cloudChatSession ?: return@update st
+                        if (s.app.packageName != pkg || s.slotDrafts[slotKey] !== draft) return@update st
+                        replacedOld = true
+                        val syncedMsgs = s.messages.map { m ->
+                            if (m.snapshotDraft === draft) m.copy(snapshotDraft = readyDraft) else m
+                        }
+                        st.copy(cloudChatSession = s.copy(slotDrafts = s.slotDrafts + (slotKey to readyDraft), messages = syncedMsgs))
+                    }
+                    if (replacedOld) draft.bundle.recycleOwnedBitmaps()
+                }
+                if (isPartialSlots) {
+                    ensureBaseModeFilesInDir(appCtx, pkg, mode, stageDir, preferPullFromDevice = true)
+                    readyDraft.bundle.writeSelectedSlotsToDirectory(stageDir, mode, selected)
+                } else {
+                    readyDraft.bundle.writeModeToDirectory(stageDir, mode)
+                }
+                if (readyDraft !== draft && _state.value.cloudChatSession?.slotDrafts?.get(slotKey) !== readyDraft) {
+                    readyDraft.bundle.recycleOwnedBitmaps()
+                }
+                RootDeployer.saveStagedMeta(appCtx, pkg, mode, draft.safeRatio, null)
+                val nextStaged = RootDeployer.scanModuleStage(appCtx)
+                _state.update { it.copy(stagedByMode = nextStaged) }
+                val msg = if (isPartialSlots) {
+                    "已替换「${current.app.label}」${mode.shortTitle}（$selectedLabel）加入待打包（共 ${nextStaged.allPackages.size} 项）"
+                } else {
+                    "已将「${current.app.label}」${mode.title}加入待打包（共 ${nextStaged.allPackages.size} 项）"
+                }
+                postSnack(msg)
+            } finally {
+                _state.update { st ->
+                    st.copy(cloudChatSession = st.cloudChatSession?.copy(isApplying = false))
+                }
             }
-            postSnack(msg)
         }
     }
 
@@ -2710,6 +3431,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun saveCloudChatToPackInternal(installNow: Boolean) {
         val snap = _state.value
         val current = snap.cloudChatSession ?: return
+        if (current.isApplying) return
         val mode = current.targetMode
         val draft = current.draftFor(snap.aiRedrawBackend, mode) ?: return
         viewModelScope.launch(Dispatchers.IO) {
@@ -2726,10 +3448,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     mode = mode,
                     safeRatio = draft.safeRatio,
                     brandTintWhite = null,
-                    customArtwork = true,
                 )
                 val nextPackStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-                val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+                val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
                 _state.update { st ->
                     st.copy(
                         packStagedByMode = nextPackStaged,
@@ -2737,9 +3458,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 if (installNow) {
-                    runWithInstallPermission {
-                        buildAndInstallPackForMode(mode)
-                    }
+                    mainHandler.post { buildAndInstallPackForMode(mode) }
                 } else {
                     postSnack("已将「${current.app.label}」加入${mode.shortTitle}图标包（共 ${nextPackStaged.forMode(mode).size} 项）")
                 }
@@ -2764,7 +3483,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (batchJob?.isActive == true) return
         val snap = _state.value
         val sel = snap.selectedForLocal(mode)
-        val targets = snap.apps.filter { sel.contains(it.packageName) }
+        val targets = filterAppsForWorkMode(snap.apps, WorkMode.ROOT).filter { sel.contains(it.packageName) }
         if (targets.isEmpty()) return
 
         batchJob = viewModelScope.launch(Dispatchers.Default) {
@@ -2830,11 +3549,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (batchJob?.isActive == true) return
         val snap = _state.value
         val sel = snap.selectedForLocal(mode)
-        val targets = snap.apps.filter { sel.contains(it.packageName) }
+        val targets = filterAppsForWorkMode(snap.apps, WorkMode.ROOT).filter { sel.contains(it.packageName) }
         if (targets.isEmpty()) return
 
         batchJob = viewModelScope.launch(Dispatchers.Default) {
             val appCtx = getApplication<Application>()
+            var finalStageRefreshed = false
             try {
                 val stageRoot = RootDeployer.moduleStageRoot(appCtx)
                 val defaultRatio = snap.safeRatioFor(mode)
@@ -2866,13 +3586,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 ensureActive()
                 val nextStaged = withContext(Dispatchers.IO) { RootDeployer.scanModuleStage(appCtx) }
                 _state.update { it.copy(batchProgress = null, stagedByMode = nextStaged) }
+                finalStageRefreshed = true
                 exitLocalMultiSelect()
                 postSnack("已将 $addedCount 项${mode.title}加入待打包（共 ${nextStaged.allPackages.size} 项）")
             } finally {
-                val nextStaged = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
-                    RootDeployer.scanModuleStage(appCtx)
+                if (!finalStageRefreshed) {
+                    val nextStaged = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                        RootDeployer.scanModuleStage(appCtx)
+                    }
+                    _state.update { it.copy(batchProgress = null, stagedByMode = nextStaged) }
                 }
-                _state.update { it.copy(batchProgress = null, stagedByMode = nextStaged) }
             }
         }
     }
@@ -2929,6 +3652,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         batchJob = viewModelScope.launch(Dispatchers.Default) {
             val appCtx = getApplication<Application>()
+            var finalStageRefreshed = false
             try {
                 val defaultRatio = snap.safeRatioFor(mode)
                 val defaultTint = snap.styleConfig.tintPureWhiteForegroundWithBrand
@@ -2958,7 +3682,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 ensureActive()
                 val (nextPackStaged, nextPackPending) = withContext(Dispatchers.IO) {
-                    CompanionIconPackBuilder.scanPackStage(appCtx) to CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+                    CompanionIconPackBuilder.scanPackStage(appCtx) to
+                        CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
                 }
                 _state.update {
                     it.copy(
@@ -2967,24 +3692,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         packPendingByMode = nextPackPending,
                     )
                 }
+                finalStageRefreshed = true
                 exitLocalMultiSelect()
                 if (installNow && addedCount > 0) {
-                    runWithInstallPermission {
-                        buildAndInstallPackForMode(mode)
-                    }
+                    mainHandler.post { buildAndInstallPackForMode(mode) }
                 } else {
                     postSnack("已将 $addedCount 项加入${mode.shortTitle}图标包（共 ${nextPackStaged.forMode(mode).size} 项）")
                 }
             } finally {
-                val (nextPackStaged, nextPackPending) = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
-                    CompanionIconPackBuilder.scanPackStage(appCtx) to CompanionIconPackBuilder.scanPendingPackStage(appCtx)
-                }
-                _state.update {
-                    it.copy(
-                        batchProgress = null,
-                        packStagedByMode = nextPackStaged,
-                        packPendingByMode = nextPackPending,
-                    )
+                if (!finalStageRefreshed) {
+                    val (nextPackStaged, nextPackPending) = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                        CompanionIconPackBuilder.scanPackStage(appCtx) to
+                            CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
+                    }
+                    _state.update {
+                        it.copy(
+                            batchProgress = null,
+                            packStagedByMode = nextPackStaged,
+                            packPendingByMode = nextPackPending,
+                        )
+                    }
                 }
             }
         }
@@ -2993,7 +3720,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun buildAndInstallPack() {
         runWithInstallPermission {
             viewModelScope.launch(Dispatchers.Default) {
-                buildAndInstallPackInternal(_state.value.packUseMonet)
+                buildAndInstallPackInternal(_state.value.packStyle)
             }
         }
     }
@@ -3007,58 +3734,53 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun buildAndInstallPackFromHome(currentTabMode: IconTargetMode) {
-        val st = _state.value
-        val tabHasPending = if (currentTabMode == IconTargetMode.MONET) {
-            st.packPendingByMode.monet.isNotEmpty()
-        } else {
-            (st.packPendingByMode.dark + st.packPendingByMode.artPlus).isNotEmpty()
-        }
+        val snap = _state.value
+        val tabHasPending = snap.packPendingByMode.forMode(currentTabMode).isNotEmpty()
         if (tabHasPending) {
             buildAndInstallPackForMode(currentTabMode)
-        } else {
+            return
+        }
+        val activeStyleMode = snap.packStyle.targetMode
+        val installedCorner = snap.installedPackStatus.cornerPreset ?: IconPackCornerPreset.ROUNDED_RECT
+        val styleOrCornerDirty = installedCorner != snap.packCornerPreset ||
+            (snap.installedPackStatus.packages.isNotEmpty() && snap.installedPackStatus.packStyle != snap.packStyle)
+        if (snap.packPendingByMode.forMode(activeStyleMode).isNotEmpty() || styleOrCornerDirty) {
             buildAndInstallPack()
+        } else {
+            buildAndInstallPackForMode(currentTabMode)
         }
     }
 
     private suspend fun buildAndInstallPackForModeInternal(mode: IconTargetMode) {
-        val targetUseMonet = mode == IconTargetMode.MONET
-        prefs.edit().putBoolean("pack_use_monet", targetUseMonet).apply()
-        _state.update { it.copy(packUseMonet = targetUseMonet) }
-        buildAndInstallPackInternal(targetUseMonet)
+        val targetStyle = IconPackStyle.fromTargetMode(mode)
+        prefs.edit().putString("pack_style", targetStyle.name).apply()
+        _state.update { it.copy(packStyle = targetStyle) }
+        buildAndInstallPackInternal(targetStyle)
     }
 
-    private suspend fun buildAndInstallPackInternal(useMonet: Boolean) {
+    private suspend fun buildAndInstallPackInternal(packStyle: IconPackStyle) {
         val appCtx = getApplication<Application>()
         val corner = _state.value.packCornerPreset
-        val msg = if (useMonet) "正在构建莫奈动态切换图标包…" else "正在构建亮暗跟随图标包…"
+        val msg = "正在构建「${packStyle.title}」图标包…"
         _state.update { it.copy(busyMessage = msg) }
         val res = try {
             withContext(Dispatchers.IO) {
-                val apkRes = CompanionIconPackBuilder.buildSignedIconPackApk(
+                CompanionIconPackBuilder.buildSignedIconPackApk(
                     context = appCtx,
-                    useMonet = useMonet,
+                    packStyle = packStyle,
                     cornerPreset = corner,
                 )
-                val nextStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-                val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
-                _state.update {
-                    it.copy(
-                        packStagedByMode = nextStaged,
-                        packPendingByMode = nextPending,
-                    )
-                }
-                apkRes
             }
         } finally {
             _state.update { it.copy(busyMessage = null) }
         }
         res.fold(
             onSuccess = { apkFile ->
-                AppDiagnosticLogger.info("IconPack", "构建伴生图标包成功 useMonet=$useMonet, corner=${corner.name}, size=${apkFile.length()}")
+                AppDiagnosticLogger.info("IconPack", "构建伴生图标包成功 style=${packStyle.name}, corner=${corner.name}, size=${apkFile.length()}")
                 triggerPackInstallOnMain(apkFile)
             },
             onFailure = { e ->
-                AppDiagnosticLogger.error("IconPack", "构建伴生图标包失败 useMonet=$useMonet, corner=${corner.name}", e)
+                AppDiagnosticLogger.error("IconPack", "构建伴生图标包失败 style=${packStyle.name}, corner=${corner.name}", e)
                 postSnack(e.message ?: "写入图标包失败")
             },
         )
@@ -3072,7 +3794,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val appCtx = getApplication<Application>()
                 CompanionIconPackBuilder.removePackStagedPackages(appCtx, packages, mode = null)
                 val nextStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-                val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+                val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
                 _state.update {
                     it.copy(
                         packStagedByMode = nextStaged,
@@ -3087,21 +3809,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun discardPendingPackApps() {
-        val installedPkgs = _state.value.installedPackStatus.packages
-        val pendingOnly = _state.value.packStagedByMode.allPackages - installedPkgs
-        if (pendingOnly.isEmpty()) return
+        val snap = _state.value
+        val activeMode = snap.packStyle.targetMode
+        val pendingForActive = snap.packPendingByMode.forMode(activeMode)
+        if (pendingForActive.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             val appCtx = getApplication<Application>()
-            CompanionIconPackBuilder.removePackStagedPackages(appCtx, pendingOnly, mode = null)
+            val installedStatus = _state.value.installedPackStatus
+            CompanionIconPackBuilder.discardPendingPackChanges(appCtx, installedStatus, mode = activeMode)
             val nextStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-            val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+            val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, installedStatus)
             _state.update {
                 it.copy(
                     packStagedByMode = nextStaged,
                     packPendingByMode = nextPending,
                 )
             }
-            postSnack("已撤销 ${pendingOnly.size} 项尚未重装的待更新图标")
+            postSnack("已撤销 ${pendingForActive.size} 项尚未重装的待更新图标")
         }
     }
 
@@ -3111,6 +3835,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             viewModelScope.launch(Dispatchers.Default) {
                 val appCtx = getApplication<Application>()
                 val corner = _state.value.packCornerPreset
+                val preferredStyle = _state.value.packStyle
                 _state.update { it.copy(busyMessage = "正在移除 ${packages.size} 项适配图标并重新构建…") }
                 val res = try {
                     withContext(Dispatchers.IO) {
@@ -3118,9 +3843,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             context = appCtx,
                             packagesToRemove = packages,
                             fallbackCornerPreset = corner,
+                            preferredPackStyle = preferredStyle,
                         )
                         val nextStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-                        val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+                        val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
                         _state.update {
                             it.copy(
                                 packStagedByMode = nextStaged,
@@ -3155,16 +3881,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     withContext(Dispatchers.IO) {
                         val apkRes = CompanionIconPackBuilder.buildInitialCleanPackApk(appCtx, clearStage = true)
                         val nextStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-                        val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+                        val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
                         prefs.edit()
-                            .putBoolean("pack_use_monet", false)
+                            .putString("pack_style", IconPackStyle.DARK.name)
                             .putString("pack_corner_preset", IconPackCornerPreset.ROUNDED_RECT.name)
                             .apply()
                         _state.update {
                             it.copy(
                                 packStagedByMode = nextStaged,
                                 packPendingByMode = nextPending,
-                                packUseMonet = false,
+                                packStyle = IconPackStyle.DARK,
                                 packCornerPreset = IconPackCornerPreset.ROUNDED_RECT,
                             )
                         }
@@ -3192,7 +3918,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val appCtx = getApplication<Application>()
             CompanionIconPackBuilder.removePackStagedPackages(appCtx, listOf(pkg), mode)
             val nextPackStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-            val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+            val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
             _state.update { s ->
                 s.copy(
                     packStagedByMode = nextPackStaged,
@@ -3211,7 +3937,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val appCtx = getApplication<Application>()
             CompanionIconPackBuilder.removePackStagedPackages(appCtx, sel, mode)
             val nextPackStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-            val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+            val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
             exitLocalMultiSelect()
             _state.update {
                 it.copy(
@@ -3226,25 +3952,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun clearPackApps(mode: IconTargetMode? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             val appCtx = getApplication<Application>()
+            val installedStatus = _state.value.installedPackStatus
             val installedForMode = if (mode != null) {
-                _state.value.installedPackStatus.adaptedPackagesFor(mode)
+                installedStatus.adaptedPackagesFor(mode)
             } else {
-                _state.value.installedPackStatus.packages
+                installedStatus.packages
             }
             if (installedForMode.isNotEmpty()) {
-                val pendingToRemove = if (mode != null) {
-                    _state.value.packPendingByMode.forMode(mode)
-                } else {
-                    _state.value.packPendingByMode.allPackages
-                }
-                if (pendingToRemove.isNotEmpty()) {
-                    CompanionIconPackBuilder.removePackStagedPackages(appCtx, pendingToRemove, mode)
-                }
+                CompanionIconPackBuilder.discardPendingPackChanges(appCtx, installedStatus, mode)
             } else {
                 CompanionIconPackBuilder.clearPackStage(appCtx, mode)
             }
             val nextPackStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-            val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+            val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, installedStatus)
             exitLocalMultiSelect()
             _state.update {
                 it.copy(
@@ -3263,7 +3983,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun exportStagedModule(onlySelected: Boolean = false) {
         viewModelScope.launch(Dispatchers.Default) {
             val snap = _state.value
-            val targetPkgs = if (onlySelected) snap.localSelectedStaged else snap.stagedByMode.allPackages
+            val officialSysPkgs = snap.apps.asSequence().filter { it.isOfficialSystemApp }.mapTo(HashSet()) { it.packageName }
+            val rawTargets = if (onlySelected) snap.localSelectedStaged else snap.stagedByMode.allPackages
+            val targetPkgs = rawTargets - officialSysPkgs
             if (targetPkgs.isEmpty()) {
                 postSnack("待打包列表为空，请先将应用加入模块")
                 return@launch
@@ -3295,12 +4017,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun exportIconModule() {
         val snap = _state.value
-        if (snap.stagedByMode.allPackages.isNotEmpty()) {
+        val officialSysPkgs = snap.apps.asSequence().filter { it.isOfficialSystemApp }.mapTo(HashSet()) { it.packageName }
+        if ((snap.stagedByMode.allPackages - officialSysPkgs).isNotEmpty()) {
             exportStagedModule(onlySelected = false)
             return
         }
         viewModelScope.launch(Dispatchers.Default) {
-            val targetPkgs = snap.managedByMode.allPackages
+            val targetPkgs = snap.managedByMode.allPackages - officialSysPkgs
             if (targetPkgs.isEmpty()) {
                 postSnack("暂无待打包或已生成的图标可导出")
                 return@launch
@@ -3378,7 +4101,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     val appCtx = getApplication<Application>()
                     CompanionIconPackBuilder.removePackStagedPackages(appCtx, targets, mode = mode)
                     val nextStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-                    val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+                    val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
                     _state.update {
                         it.copy(
                             packStagedByMode = nextStaged,
@@ -3392,6 +4115,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     viewModelScope.launch(Dispatchers.Default) {
                         val appCtx = getApplication<Application>()
                         val corner = _state.value.packCornerPreset
+                        val preferredStyle = _state.value.packStyle
                         _state.update { it.copy(busyMessage = "正在恢复 ${targets.size} 项默认图标并重新构建…") }
                         val res = try {
                             withContext(Dispatchers.IO) {
@@ -3400,9 +4124,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                     packagesToRemove = targets,
                                     fallbackCornerPreset = corner,
                                     targetMode = mode,
+                                    preferredPackStyle = preferredStyle,
                                 )
                                 val nextStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-                                val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
+                                val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
                                 _state.update {
                                     it.copy(
                                         packStagedByMode = nextStaged,
@@ -3491,7 +4216,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val r = if (isNormal) {
                     CompanionIconPackBuilder.backupNormalPackData(
                         context = appCtx,
-                        useMonet = snap.packUseMonet,
+                        packStyle = snap.packStyle,
                         cornerPreset = snap.packCornerPreset,
                     )
                 } else {
@@ -3666,30 +4391,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         val appCtx = getApplication<Application>()
         val nextPackStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-        val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx)
-        val effectiveUseMonet = summary.restoredUseMonet ?: when {
-            summary.importedMonet && !summary.importedDarkOrArt -> true
-            summary.importedDarkOrArt -> false
-            else -> _state.value.packUseMonet
-        }
+        val nextPackPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
+        val effectiveStyle = summary.resolveEffectivePackStyle(_state.value.packStyle)
         val effectiveCorner = summary.restoredCornerPreset ?: _state.value.packCornerPreset
         prefs.edit()
-            .putBoolean("pack_use_monet", effectiveUseMonet)
+            .putString("pack_style", effectiveStyle.name)
             .putString("pack_corner_preset", effectiveCorner.name)
             .apply()
         _state.update {
             it.copy(
                 packStagedByMode = nextPackStaged,
                 packPendingByMode = nextPackPending,
-                packUseMonet = effectiveUseMonet,
+                packStyle = effectiveStyle,
                 packCornerPreset = effectiveCorner,
             )
         }
         postSnack("已导入 ${summary.appCount} 款图标至图标包")
+        if (testSkipPackBuildOnImport) return
         mainHandler.post {
             runWithInstallPermission {
                 viewModelScope.launch(Dispatchers.Default) {
-                    buildAndInstallPackInternal(effectiveUseMonet)
+                    buildAndInstallPackInternal(effectiveStyle)
                 }
             }
         }
@@ -3763,6 +4485,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         apiKey: String,
         suggestedModels: List<String> = emptyList(),
     ) {
+        ensureAiStateHydrated()
         val trimmedUrl = baseUrl.trim()
         if (trimmedUrl.isEmpty()) {
             postSnack("请填写供应商基础 URL")
@@ -3821,6 +4544,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteAiProvider(providerId: String) {
+        ensureAiStateHydrated()
         val snap = _state.value
         val removed = snap.aiProviders.firstOrNull { it.id == providerId } ?: return
         val remaining = snap.aiProviders.filterNot { it.id == providerId }
@@ -3844,6 +4568,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectActiveAiProvider(providerId: String) {
+        ensureAiStateHydrated()
         val snap = _state.value
         val targetProv = snap.aiProviders.firstOrNull { it.id == providerId } ?: return
         val preferredModel = targetProv.selectedModel.takeIf {
@@ -3858,6 +4583,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectActiveAiModel(providerId: String, modelName: String) {
+        ensureAiStateHydrated()
         val snap = _state.value
         val trimmedModel = modelName.trim()
         if (trimmedModel.isEmpty()) return
@@ -3879,6 +4605,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun addModelToProvider(providerId: String, modelName: String, selectAsActive: Boolean = true) {
+        ensureAiStateHydrated()
         val trimmed = modelName.trim()
         if (trimmed.isEmpty()) {
             postSnack("请输入模型 ID")
@@ -3904,6 +4631,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun removeModelFromProvider(providerId: String, modelName: String) {
+        ensureAiStateHydrated()
         val snap = _state.value
         val updated = snap.aiProviders.map { p ->
             if (p.id == providerId) {
@@ -3927,6 +4655,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun updateAiReasoningEffort(effort: AiReasoningEffort) {
+        ensureAiStateHydrated()
         val snap = _state.value
         persistAiProvidersAndSyncState(
             providers = snap.aiProviders,
@@ -3937,6 +4666,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openModelPickerForProvider(providerId: String) {
+        ensureAiStateHydrated()
         val prov = _state.value.aiProviders.firstOrNull { it.id == providerId } ?: return
         _state.update {
             it.copy(
@@ -3952,6 +4682,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun fetchModelsForProvider(providerId: String, openPickerWhenLarge: Boolean = false) {
+        ensureAiStateHydrated()
         val prov = _state.value.aiProviders.firstOrNull { it.id == providerId } ?: return
         val probeCfg = CloudAiConfig(
             baseUrl = prov.baseUrl,
@@ -4203,10 +4934,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         iconCache.evictAll()
 
         studioParamTicks.value = null
-        cloudRatioTicks.value = null
+        cancelCloudRatioJobsForPackage(null)
         _state.update { it.copy(studioSession = null, cloudChatSession = null, inFlightChatSessions = emptyMap()) }
         synchronized(warmChatSessions) { warmChatSessions.clear() }
         segmenter.close()
+        LocalAiRedrawEngine.releaseRuntime()
         super.onCleared()
     }
 
@@ -4219,21 +4951,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ): Boolean = if (hasRoot) {
             app.hasUxFor(mode)
         } else {
-            app.hasUxFor(mode) || managed.forMode(mode).contains(app.packageName)
+            val modeSet = managed.forMode(mode)
+            app.hasUxFor(mode) ||
+                modeSet.contains(app.packageName) ||
+                (app.packageName == PureIconScanner.PKG_PHONE_MANAGER_SHELL &&
+                    modeSet.contains(PureIconScanner.PKG_PHONE_MANAGER_TARGET))
         }
 
         fun isAppAdaptedInPack(
             app: AppIconEntry,
             mode: IconTargetMode,
             packStatus: InstalledPackStatus,
-        ): Boolean = packStatus.isInstalled &&
-            packStatus.adaptedPackagesFor(mode).contains(app.packageName)
+        ): Boolean = packStatus.adaptedPackagesFor(mode).contains(app.packageName)
 
         fun isAppNativelyAdapted(app: AppIconEntry, mode: IconTargetMode): Boolean = when (mode) {
             IconTargetMode.DARK -> app.hasBuiltInDark
             IconTargetMode.MONET -> app.hasNativeMonochrome
             IconTargetMode.ART_PLUS -> false
         }
+
+        fun filterAppsForWorkMode(
+            apps: List<AppIconEntry>,
+            workMode: WorkMode,
+        ): List<AppIconEntry> =
+            if (workMode == WorkMode.ROOT) apps.filterNot { it.isOfficialSystemApp } else apps
 
         fun filterLocalApps(
             apps: List<AppIconEntry>,
@@ -4247,6 +4988,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             query: String,
             hasRoot: Boolean = false,
         ): List<AppIconEntry> {
+            val baseApps = filterAppsForWorkMode(apps, workMode)
             val q = query.trim()
             if (adaptedTab == AdaptedFilterTab.STAGED) {
                 val stagedSet = if (workMode == WorkMode.NORMAL) {
@@ -4254,7 +4996,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     staged.allPackages
                 }
-                return apps.filter { app ->
+                return baseApps.filter { app ->
                     stagedSet.contains(app.packageName) && (
                         q.isEmpty() ||
                             app.label.contains(q, ignoreCase = true) ||
@@ -4262,7 +5004,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         )
                 }
             }
-            return apps.filter { app ->
+            return baseApps.filter { app ->
                 val isAdaptedForMode = if (workMode == WorkMode.NORMAL) {
                     // When a third-party icon pack is active on ColorOS Launcher, native `uxicons` /
                     // APK `<monochrome>` / `-night` icons do NOT take effect unless included in the pack.
@@ -4287,10 +5029,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         fun filterCloudApps(
             apps: List<AppIconEntry>,
             query: String,
+            workMode: WorkMode = WorkMode.NORMAL,
         ): List<AppIconEntry> {
+            val baseApps = filterAppsForWorkMode(apps, workMode)
             val q = query.trim()
-            if (q.isEmpty()) return apps
-            return apps.filter { app ->
+            if (q.isEmpty()) return baseApps
+            return baseApps.filter { app ->
                 app.label.contains(q, ignoreCase = true) || app.packageName.contains(q, ignoreCase = true)
             }
         }

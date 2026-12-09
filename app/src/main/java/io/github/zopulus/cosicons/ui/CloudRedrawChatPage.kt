@@ -250,8 +250,9 @@ fun CloudRedrawChatPage(
         vm.consumeCloudInputRestore()
     }
 
-    LaunchedEffect(visibleMessages.size, slotSending, mode, backend) {
-        val total = visibleMessages.size + (if (slotSending) 1 else 0)
+    val hasSlotError = slotError != null
+    LaunchedEffect(visibleMessages.size, slotSending, hasSlotError, mode, backend) {
+        val total = visibleMessages.size + (if (slotSending) 1 else 0) + (if (hasSlotError) 1 else 0)
         if (total > 0) {
             chatListState.animateScrollToItem(total - 1)
         }
@@ -501,11 +502,17 @@ fun CloudRedrawChatPage(
                 }
 
                 if (!isLocalBackend || localReady) {
-                    items(visibleMessages, key = { it.id }) { msg ->
+                    items(
+                        items = visibleMessages,
+                        key = { it.id },
+                        contentType = { if (it.isUser) "user_msg" else "ai_msg" },
+                    ) { msg ->
+                        val slotDraft = session.draftFor(msg.backend, msg.mode)
+                        val snap = msg.snapshotDraft
                         ChatMessageBubble(
                             message = msg,
-                            isActiveSnapshot = msg.snapshotDraft != null && session.draftFor(msg.backend, msg.mode) === msg.snapshotDraft,
-                            canRevert = !session.isApplying,
+                            isActiveSnapshot = snap != null && (slotDraft === snap || slotDraft?.rawBitmap === snap.rawBitmap),
+                            canRevert = !session.isApplying && !session.isReverting,
                             onSelectSnapshot = { vm.adoptCloudSnapshot(msg) },
                             onCopy = { vm.copyCloudChatMessage(msg) },
                             onRevert = {
@@ -597,7 +604,7 @@ fun CloudRedrawChatPage(
                                     .size(36.dp)
                                     .clip(CircleShape)
                                     .background(COUITheme.colorScheme.secondaryContainer)
-                                    .clickable(enabled = !slotSending) {
+                                    .clickable(enabled = !slotSending && !session.isReverting) {
                                         if (isLocalBackend) {
                                             pickImageLauncher.launch("image/*")
                                         } else {
@@ -674,7 +681,7 @@ fun CloudRedrawChatPage(
                         }
 
                         // Right: Primary COUI Send Action
-                        val canSend = !slotSending
+                        val canSend = !slotSending && !session.isReverting
                         Box(
                             modifier = Modifier
                                 .size(36.dp)
@@ -1072,7 +1079,6 @@ private fun CloudLiveComparisonRow(
             // Normal (Icon Pack) Mode: 1×1 Original + 1×1 Redrawn Preview (without bottom text labels)
             val tileSize = 56.dp
             val baseRatio = (draft?.safeRatio ?: 0.72f).coerceAtLeast(0.35f)
-            val sel1x1 = CustomTileSlot.TILE_1X1 in selectedTiles
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -1116,9 +1122,6 @@ private fun CloudLiveComparisonRow(
                         baseRatio = baseRatio,
                         liveRatioProvider = liveRatioProvider,
                         contentScale = ContentScale.Fit,
-                        isSelected = sel1x1,
-                        hasAnySelection = hasAnySelection,
-                        onClick = { onToggleTile(CustomTileSlot.TILE_1X1) },
                     )
                 }
             }

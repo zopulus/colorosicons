@@ -17,10 +17,12 @@ object ColorMath {
 
     data class Oklch(val l: Double, val c: Double, val hRad: Double)
 
+    private val SRGB_TO_LINEAR_LUT = DoubleArray(256) { i -> srgbToLinear(i / 255.0) }
+
     fun argbToOklch(color: Int): Oklch {
-        val r = srgbToLinear(Color.red(color) / 255.0)
-        val g = srgbToLinear(Color.green(color) / 255.0)
-        val b = srgbToLinear(Color.blue(color) / 255.0)
+        val r = SRGB_TO_LINEAR_LUT[Color.red(color)]
+        val g = SRGB_TO_LINEAR_LUT[Color.green(color)]
+        val b = SRGB_TO_LINEAR_LUT[Color.blue(color)]
 
         val l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
         val m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
@@ -113,13 +115,14 @@ object ColorMath {
         } else {
             oklch.c
         }
+        if (tunedL == oklch.l && tunedC == oklch.c) return argb
         return oklchToArgb(Oklch(tunedL.coerceIn(0.0, 0.995), tunedC, oklch.hRad), a)
     }
 
     fun relativeLuminance(color: Int): Double {
-        val r = srgbToLinear(Color.red(color) / 255.0)
-        val g = srgbToLinear(Color.green(color) / 255.0)
-        val b = srgbToLinear(Color.blue(color) / 255.0)
+        val r = SRGB_TO_LINEAR_LUT[Color.red(color)]
+        val g = SRGB_TO_LINEAR_LUT[Color.green(color)]
+        val b = SRGB_TO_LINEAR_LUT[Color.blue(color)]
         return 0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 

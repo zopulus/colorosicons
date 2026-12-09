@@ -57,8 +57,10 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -78,7 +80,6 @@ import io.github.suqi8.coui.kmp.basic.BasicComponentDefaults
 import io.github.suqi8.coui.kmp.basic.ButtonDefaults
 import io.github.suqi8.coui.kmp.basic.Card
 import io.github.suqi8.coui.kmp.basic.CardListGroup
-import io.github.suqi8.coui.kmp.basic.ChipTabRow
 import io.github.suqi8.coui.kmp.basic.DropdownArrowEndAction
 import io.github.suqi8.coui.kmp.basic.DropdownDefaults
 import io.github.suqi8.coui.kmp.basic.DropdownImpl
@@ -129,6 +130,7 @@ import io.github.zopulus.cosicons.core.CloudPromptEntry
 import io.github.zopulus.cosicons.core.CompanionIconPackBuilder
 import io.github.zopulus.cosicons.core.FolderBackupItem
 import io.github.zopulus.cosicons.core.IconPackCornerPreset
+import io.github.zopulus.cosicons.core.IconPackStyle
 import io.github.zopulus.cosicons.core.IconTargetMode
 import io.github.zopulus.cosicons.core.PromptScope
 import io.github.zopulus.cosicons.core.WorkMode
@@ -169,6 +171,7 @@ fun SettingsHomePage(
     var showPackRefreshTipDialog by remember { mutableStateOf(false) }
     var showModuleDiffDialog by remember { mutableStateOf(false) }
     var pendingStyleOrCornerPromptLabel by remember { mutableStateOf<String?>(null) }
+
     val isNormalMode = state.workMode == WorkMode.NORMAL
     val isDefaultRatio = abs(state.styleConfig.darkSafeRatio - 0.72f) < 0.005f &&
         abs(state.styleConfig.artSafeRatio - 0.72f) < 0.005f &&
@@ -261,16 +264,22 @@ fun SettingsHomePage(
                     val allManagedCount = remember(status.packages, state.packStagedByMode.allPackages) {
                         (status.packages + state.packStagedByMode.allPackages).size
                     }
-                    val pendingTotalCount = state.packPendingByMode.allPackages.size
+                    val activeStyleMode = state.packStyle.targetMode
+                    val pendingActiveCount = state.packPendingByMode.forMode(activeStyleMode).size
+                    val styleOrCornerDirty = installedCorner != state.packCornerPreset ||
+                        (status.packages.isNotEmpty() && status.packStyle != state.packStyle)
                     val hasGlobalShape = installedCorner != IconPackCornerPreset.ROUNDED_RECT
                     val adaptedSummary = when {
-                        allManagedCount > 0 && pendingTotalCount > 0 ->
-                            "$allManagedCount 项 · $pendingTotalCount 待更新"
+                        allManagedCount > 0 && pendingActiveCount > 0 ->
+                            "$allManagedCount 项 · $pendingActiveCount 待更新"
+                        allManagedCount > 0 && styleOrCornerDirty ->
+                            "$allManagedCount 项 · 待重装"
                         allManagedCount > 0 -> "$allManagedCount 项"
                         hasGlobalShape -> "${installedCorner.title} · 全局形状"
                         else -> "初始状态"
                     }
-                    val styleOptions = remember { listOf("亮暗双色", "莫奈取色") }
+                    val styleOptions = remember { IconPackStyle.entries.map { it.title } }
+                    val selectedStyleIndex = IconPackStyle.entries.indexOf(state.packStyle).coerceAtLeast(0)
                     val cornerOptions = remember { IconPackCornerPreset.entries.map { it.title } }
                     val selectedCornerIndex = IconPackCornerPreset.entries.indexOf(state.packCornerPreset).coerceAtLeast(0)
 
@@ -302,16 +311,23 @@ fun SettingsHomePage(
                             item(key = "pack_style_dropdown") {
                                 CouiRightSideDropdownPreference(
                                     items = styleOptions,
-                                    selectedIndex = if (state.packUseMonet) 1 else 0,
+                                    selectedIndex = selectedStyleIndex,
                                     title = "图标风格",
-                                    summary = if (state.packUseMonet) "深浅配色随系统自动切换" else "亮色显示 ART+，暗色显示暗色图标",
+                                    summary = state.packStyle.summary,
                                     enabled = isPackActionEnabled,
                                     onSelectedIndexChange = { idx ->
-                                        val targetMonet = idx == 1
-                                        val prev = state.packUseMonet
-                                        vm.updatePackUseMonet(targetMonet)
-                                        if (prev != targetMonet || (status.packages.isNotEmpty() && status.useMonet != targetMonet)) {
-                                            pendingStyleOrCornerPromptLabel = if (targetMonet) "莫奈取色" else "亮暗双色"
+                                        val targetStyle = IconPackStyle.entries.getOrElse(idx) {
+                                            IconPackStyle.DARK
+                                        }
+                                        val prev = state.packStyle
+                                        vm.updatePackStyle(targetStyle)
+                                        val needsReinstall = if (status.packages.isNotEmpty()) {
+                                            status.packStyle != targetStyle
+                                        } else {
+                                            prev != targetStyle && state.packStagedByMode.forMode(targetStyle.targetMode).isNotEmpty()
+                                        }
+                                        if (needsReinstall) {
+                                            pendingStyleOrCornerPromptLabel = targetStyle.title
                                         }
                                     },
                                 )
@@ -322,18 +338,17 @@ fun SettingsHomePage(
                                     selectedIndex = selectedCornerIndex,
                                     title = "图标圆角",
                                     summary = if (state.packCornerPreset == IconPackCornerPreset.ROUNDED_RECT) {
-                                        "保持系统默认圆角矩形"
+                                        "系统默认圆角矩形"
                                     } else {
-                                        "未适配应用也将统一裁剪为${state.packCornerPreset.title}"
+                                        "统一裁剪为${state.packCornerPreset.title}"
                                     },
                                     enabled = isPackActionEnabled,
                                     onSelectedIndexChange = { idx ->
                                         val targetPreset = IconPackCornerPreset.entries.getOrElse(idx) {
                                             IconPackCornerPreset.ROUNDED_RECT
                                         }
-                                        val prev = state.packCornerPreset
                                         vm.updatePackCornerPreset(targetPreset)
-                                        if (prev != targetPreset || installedCorner != targetPreset) {
+                                        if (installedCorner != targetPreset) {
                                             pendingStyleOrCornerPromptLabel = targetPreset.title
                                         }
                                     },
@@ -496,7 +511,7 @@ fun SettingsHomePage(
                         color = COUITheme.colorScheme.labelPrimary,
                     )
                     Text(
-                        text = "无需 Root 权限，也不受系统版本限制。本应用自身即为桌面图标包，支持随系统亮暗模式自动切换图标与全局圆角形状（超椭圆、圆形），更新安装后前往系统「图标风格」选用即可生效。",
+                        text = "无需 Root，本应用自身即为图标包，支持暗色图标、ART+ 图标、莫奈取色三种风格及全局圆角裁剪。",
                         fontSize = 13.5.sp,
                         lineHeight = 20.sp,
                         color = COUITheme.colorScheme.labelSecondary,
@@ -510,7 +525,7 @@ fun SettingsHomePage(
                         color = COUITheme.colorScheme.labelPrimary,
                     )
                     Text(
-                        text = "需要授予 Root 权限，支持 ColorOS 15 / 16 / 17。支持直接写入系统扩展图标目录或打包导出模块（ColorOS 16 / 17 完整支持暗色、ART+、莫奈及灵动大图标；ColorOS 15 系统原生支持 ART+ 与莫奈 1×1，暗色图标建议使用普通模式）。",
+                        text = "需 Root 权限（ColorOS 15–17），支持直写系统目录或导出模块（ColorOS 16 / 17 完整支持暗色、ART+、莫奈及大图标）。",
                         fontSize = 13.5.sp,
                         lineHeight = 20.sp,
                         color = COUITheme.colorScheme.labelSecondary,
@@ -531,8 +546,8 @@ fun SettingsHomePage(
         val promptLabel = pendingStyleOrCornerPromptLabel
         OverlayDialog(
             show = promptLabel != null,
-            title = "更新图标包提示",
-            summary = promptLabel?.let { "已切换为「$it」，需重新安装图标包后桌面方可生效。若还要继续调整其他选项可点「稍后更新」攒齐一次重装。" },
+            title = "更新图标包",
+            summary = promptLabel?.let { "已切换为「$it」，重装图标包后生效。" },
             onDismissRequest = { pendingStyleOrCornerPromptLabel = null },
         ) {
             DialogButtonBar(
@@ -553,7 +568,7 @@ fun SettingsHomePage(
         OverlayDialog(
             show = showPackRefreshTipDialog,
             title = "刷新缓存提示",
-            summary = "重新安装后，请前往系统「图标风格」先切换为其他样式，再切回本图标包即可刷新桌面缓存。",
+            summary = "重装图标包后，若桌面未立即更新，可在系统「图标风格」中切至其他样式再切回。",
             onDismissRequest = { showPackRefreshTipDialog = false },
         ) {
             DialogButtonBar(
@@ -562,7 +577,7 @@ fun SettingsHomePage(
                     onClick = { showPackRefreshTipDialog = false },
                 ),
                 positive = DialogButtonBarAction(
-                    text = "更换系统图标包",
+                    text = "前往图标风格",
                     onClick = {
                         showPackRefreshTipDialog = false
                         vm.openSystemIconStyleSettings()
@@ -982,22 +997,6 @@ private fun LocalAiExtensionSubPage(
 
 private val CloudAiCategoryLabels = listOf("供应商", "模型", "提示词设置")
 
-private data class ProviderPresetSpec(
-    val chipLabel: String,
-    val defaultName: String,
-    val defaultBaseUrl: String,
-    val suggestedModels: List<String>,
-)
-
-private val BuiltInProviderPresets = listOf(
-    ProviderPresetSpec("自定义", "", "", emptyList()),
-    ProviderPresetSpec("DeepSeek", "DeepSeek", "https://api.deepseek.com", listOf("deepseek-flash")),
-    ProviderPresetSpec("OpenAI", "OpenAI", "https://api.openai.com/v1", listOf("gpt-4o", "gpt-4.1")),
-    ProviderPresetSpec("Gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta", listOf("gemini-2.5-flash", "gemini-2.5-pro")),
-    ProviderPresetSpec("Anthropic", "Anthropic", "https://api.anthropic.com/v1", listOf("claude-sonnet-4-20250514")),
-    ProviderPresetSpec("硅基流动", "硅基流动", "https://api.siliconflow.cn/v1", emptyList()),
-)
-
 // ============================================================================
 // Secondary Page 2B: 云端 AI 服务 (阅读 MD3 分类式：供应商 | 模型 | 提示词设置)
 // ============================================================================
@@ -1091,7 +1090,7 @@ private fun CloudAiServiceSubPage(
                                         color = COUITheme.colorScheme.labelPrimary,
                                     )
                                     Text(
-                                        text = "支持添加 DeepSeek、OpenAI、Google Gemini、Anthropic 及任意兼容中转站，随时在模型栏一键切换。",
+                                        text = "支持添加多个自定义 AI 接口供应商，随时在模型栏一键切换。",
                                         fontSize = 13.5.sp,
                                         lineHeight = 20.sp,
                                         color = COUITheme.colorScheme.labelSecondary,
@@ -1468,7 +1467,7 @@ private fun CloudAiServiceSubPage(
                     value = manualModelDraft,
                     onValueChange = { manualModelDraft = it },
                     title = "模型 ID",
-                    label = "例如 deepseek-flash / gpt-4o",
+                    label = "输入自定义模型名称",
                     showClearButton = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1550,12 +1549,10 @@ private fun ProviderConfigBottomSheet(
     onSave: (existingId: String?, name: String, baseUrl: String, apiKey: String, models: List<String>) -> Unit,
     onRequestDelete: (AiProviderEntry) -> Unit,
 ) {
-    var selectedPresetIdx by remember(show, existing?.id) { mutableIntStateOf(0) }
     var nameDraft by remember(show, existing?.id) { mutableStateOf(existing?.name.orEmpty()) }
     var urlDraft by remember(show, existing?.id) { mutableStateOf(existing?.baseUrl.orEmpty()) }
     var keyDraft by remember(show, existing?.id) { mutableStateOf(existing?.apiKey.orEmpty()) }
     var modelsDraft by remember(show, existing?.id) { mutableStateOf(existing?.models.orEmpty()) }
-    val presetLabels = remember { BuiltInProviderPresets.map { it.chipLabel } }
 
     CouiPredictiveBottomSheet(
         show = show,
@@ -1568,29 +1565,12 @@ private fun ProviderConfigBottomSheet(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState()),
         ) {
-            if (existing == null) {
-                ChipTabRow(
-                    tabs = presetLabels,
-                    selectedTabIndex = selectedPresetIdx,
-                    onTabSelected = { idx ->
-                        selectedPresetIdx = idx
-                        val spec = BuiltInProviderPresets.getOrNull(idx) ?: return@ChipTabRow
-                        nameDraft = spec.defaultName
-                        urlDraft = spec.defaultBaseUrl
-                        modelsDraft = spec.suggestedModels
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp),
-                )
-            }
-
             KeyboardAutoLiftBox {
                 InputView(
                     value = nameDraft,
                     onValueChange = { nameDraft = it },
                     title = "供应商名称",
-                    label = "例如 DeepSeek / OmniAI（留空自动识别）",
+                    label = "自定义名称（留空按网址自动生成）",
                     showClearButton = true,
                     modifier = Modifier
                         .padding(horizontal = 16.dp)
@@ -1754,6 +1734,7 @@ private fun ModelPickerBottomSheet(
                         itemsIndexed(
                             items = filtered,
                             key = { _, m -> m },
+                            contentType = { _, _ -> "model_row" },
                         ) { _, modelId ->
                             RadioButtonPreference(
                                 title = modelId,
@@ -2324,15 +2305,14 @@ private fun PackStatusSubPage(
 ) {
     val status = state.installedPackStatus
     val staged = state.packStagedByMode
+    val activeStyleMode = state.packStyle.targetMode
     val appByPkg = remember(state.apps) {
         state.apps.associateBy { it.packageName }
     }
     val allManagedSet = remember(status.packages, staged.allPackages) {
         status.packages + staged.allPackages
     }
-    val pendingOnlySet = remember(status.packages, staged.allPackages) {
-        staged.allPackages - status.packages
-    }
+    val pendingActiveSet = state.packPendingByMode.forMode(activeStyleMode)
     val sortedManagedPkgs = remember(allManagedSet, appByPkg) {
         allManagedSet.sortedWith(
             compareBy({ appByPkg[it]?.label ?: it }, { it }),
@@ -2345,6 +2325,22 @@ private fun PackStatusSubPage(
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     var showDiscardPendingConfirm by remember { mutableStateOf(false) }
     var showResetInitialConfirm by remember { mutableStateOf(false) }
+    val multiSelectDismiss = rememberPredictiveDismissState()
+
+    LaunchedEffect(selecting) {
+        if (selecting) {
+            multiSelectDismiss.reset()
+        }
+    }
+
+    PredictiveDismissHandler(
+        state = multiSelectDismiss,
+        enabled = selecting,
+        onDismiss = {
+            selecting = false
+            selectedPkgs = emptySet()
+        },
+    )
 
     LaunchedEffect(sortedManagedPkgs) {
         selectedPkgs = selectedPkgs.intersect(sortedManagedPkgs.toSet())
@@ -2418,33 +2414,44 @@ private fun PackStatusSubPage(
             }
         },
         bottomBar = {
-            FloatingEditToolbar(visible = selecting) {
-                FloatingEditToolbarItem(
-                    onClick = {
-                        selecting = false
-                        selectedPkgs = emptySet()
-                    },
-                    icon = COUIIcons.Close,
-                    label = "取消",
-                    enabled = true,
-                )
-                FloatingEditToolbarItem(
-                    onClick = {
-                        if (selectedPkgs.isNotEmpty()) {
-                            if (batchNeedsReinstall) {
-                                showBatchDeleteConfirm = true
-                            } else {
-                                val toRemove = selectedPkgs
-                                selecting = false
-                                selectedPkgs = emptySet()
-                                vm.removeManagedPackApps(toRemove)
+            Box(
+                modifier = Modifier.graphicsLayer {
+                    val p = ColorOSBackGestureEasing.transform(multiSelectDismiss.progress.coerceIn(0f, 1f))
+                    translationY = p * 52.dp.toPx()
+                    alpha = 1f - p * 0.85f
+                    val sc = 1f - p * 0.04f
+                    scaleX = sc
+                    scaleY = sc
+                },
+            ) {
+                FloatingEditToolbar(visible = selecting) {
+                    FloatingEditToolbarItem(
+                        onClick = {
+                            selecting = false
+                            selectedPkgs = emptySet()
+                        },
+                        icon = COUIIcons.Close,
+                        label = "取消",
+                        enabled = true,
+                    )
+                    FloatingEditToolbarItem(
+                        onClick = {
+                            if (selectedPkgs.isNotEmpty()) {
+                                if (batchNeedsReinstall) {
+                                    showBatchDeleteConfirm = true
+                                } else {
+                                    val toRemove = selectedPkgs
+                                    selecting = false
+                                    selectedPkgs = emptySet()
+                                    vm.removeManagedPackApps(toRemove)
+                                }
                             }
-                        }
-                    },
-                    icon = COUIIcons.Reset,
-                    label = if (batchNeedsReinstall) "删除并重装" else "直接移除",
-                    enabled = selectedPkgs.isNotEmpty(),
-                )
+                        },
+                        icon = COUIIcons.Reset,
+                        label = if (batchNeedsReinstall) "删除并重装" else "直接移除",
+                        enabled = selectedPkgs.isNotEmpty(),
+                    )
+                }
             }
         },
     ) { scope ->
@@ -2462,8 +2469,7 @@ private fun PackStatusSubPage(
                                 val cornerLabel = (status.cornerPreset ?: IconPackCornerPreset.ROUNDED_RECT).title
                                 val styleDesc = when {
                                     status.packages.isEmpty() && status.cornerPreset == null -> "初始状态"
-                                    status.useMonet -> "莫奈取色 · $cornerLabel"
-                                    else -> "亮暗双色 · $cornerLabel"
+                                    else -> "${status.packStyle.title} · $cornerLabel"
                                 }
                                 BasicComponent(
                                     title = "当前生效配置",
@@ -2471,9 +2477,9 @@ private fun PackStatusSubPage(
                                 )
                             }
                             val installedCornerInPage = status.cornerPreset ?: IconPackCornerPreset.ROUNDED_RECT
-                            val hasUninstalledChanges = state.packPendingByMode.allPackages.isNotEmpty() ||
+                            val hasUninstalledChanges = pendingActiveSet.isNotEmpty() ||
                                 installedCornerInPage != state.packCornerPreset ||
-                                (status.packages.isNotEmpty() && status.useMonet != state.packUseMonet)
+                                (status.packages.isNotEmpty() && status.packStyle != state.packStyle)
                             if (hasUninstalledChanges) {
                                 item(key = "pack_apply_pending_now") {
                                     BasicComponent(
@@ -2487,11 +2493,11 @@ private fun PackStatusSubPage(
                                     )
                                 }
                             }
-                            if (pendingOnlySet.isNotEmpty()) {
+                            if (pendingActiveSet.isNotEmpty()) {
                                 item(key = "pack_discard_pending") {
                                     BasicComponent(
                                         title = "撤销未重装的待更新项",
-                                        summary = "仅移除尚未写入安装包的 ${pendingOnlySet.size} 项新增图标，不影响已生效图标",
+                                        summary = "仅移除当前「${state.packStyle.title}」下尚未写入安装包的 ${pendingActiveSet.size} 项图标，不影响已生效图标",
                                         onClick = { showDiscardPendingConfirm = true },
                                     )
                                 }
@@ -2512,8 +2518,8 @@ private fun PackStatusSubPage(
             }
 
             item(key = "pack_adapted_header") {
-                val headerLabel = if (pendingOnlySet.isNotEmpty()) {
-                    "全部适配图标（${sortedManagedPkgs.size} 项 · 含 ${pendingOnlySet.size} 项待更新）"
+                val headerLabel = if (pendingActiveSet.isNotEmpty()) {
+                    "全部适配图标（${sortedManagedPkgs.size} 项 · 含 ${pendingActiveSet.size} 项待更新）"
                 } else {
                     "全部适配图标（${sortedManagedPkgs.size} 项）"
                 }
@@ -2545,11 +2551,18 @@ private fun PackStatusSubPage(
                 itemsIndexed(
                     items = sortedManagedPkgs,
                     key = { _, pkg -> "pack_managed_$pkg" },
+                    contentType = { _, pkg -> if (appByPkg.containsKey(pkg)) "app_row" else "uninstalled_row" },
                 ) { index, pkg ->
                     val entry = appByPkg[pkg]
-                    val isPendingOnly = pendingOnlySet.contains(pkg)
+                    val isInstalledInApk = status.packages.contains(pkg)
+                    val isPendingActive = pendingActiveSet.contains(pkg)
+                    val rowTag = when {
+                        isPendingActive -> "待更新"
+                        !isInstalledInApk -> "仅暂存"
+                        else -> null
+                    }
                     val requestRemoveSingle = {
-                        if (isPendingOnly) {
+                        if (!isInstalledInApk) {
                             vm.removeManagedPackApps(setOf(pkg))
                         } else {
                             pendingSingleDelete = pkg to (entry?.label ?: pkg)
@@ -2564,7 +2577,7 @@ private fun PackStatusSubPage(
                             selecting = selecting,
                             checked = selectedPkgs.contains(pkg),
                             customSummary = modesDescFor(pkg),
-                            trailingTag = if (isPendingOnly) "待更新" else null,
+                            trailingTag = rowTag,
                             onRemoveClick = if (!selecting) {
                                 { requestRemoveSingle() }
                             } else {
@@ -2596,7 +2609,7 @@ private fun PackStatusSubPage(
                                 title = pkg,
                                 summary = buildString {
                                     append(modesDescFor(pkg))
-                                    if (isPendingOnly) append(" · 待更新")
+                                    if (rowTag != null) append(" · $rowTag")
                                     append(" · 应用未安装")
                                 },
                                 endActions = {
@@ -2681,7 +2694,7 @@ private fun PackStatusSubPage(
         OverlayDialog(
             show = showDiscardPendingConfirm,
             title = "撤销待更新图标",
-            summary = "确定移除尚未重装生效的 ${pendingOnlySet.size} 项新增图标吗？当前已安装生效的图标不会受影响。",
+            summary = "确定移除当前「${state.packStyle.title}」下尚未重装生效的 ${pendingActiveSet.size} 项图标吗？已安装生效的图标不会受影响。",
             onDismissRequest = { showDiscardPendingConfirm = false },
         ) {
             DialogButtonBar(
@@ -2842,14 +2855,16 @@ private fun AboutSubPage(
     val context = LocalContext.current
     val isDarkTheme = COUITheme.colorScheme.isDark
     val iconShapes = rememberSystemIconShapes()
-    val appIconBitmap = remember(context, isDarkTheme) {
-        runCatching {
-            CompanionIconPackBuilder.renderSelfAppIconBitmap(
-                context = context,
-                nightMode = isDarkTheme,
-                sizePx = 240,
-            ).asImageBitmap()
-        }.getOrNull()
+    val appIconBitmap by produceState<ImageBitmap?>(initialValue = null, context, isDarkTheme) {
+        value = withContext(Dispatchers.Default) {
+            runCatching {
+                CompanionIconPackBuilder.renderSelfAppIconBitmap(
+                    context = context,
+                    nightMode = isDarkTheme,
+                    sizePx = 240,
+                ).asImageBitmap()
+            }.getOrNull()
+        }
     }
     val diagErrorCount by produceState(initialValue = 0, context) {
         value = withContext(Dispatchers.IO) {
@@ -2876,9 +2891,9 @@ private fun AboutSubPage(
                             .background(COUITheme.colorScheme.card),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (appIconBitmap != null) {
+                        appIconBitmap?.let { iconBmp ->
                             Image(
-                                bitmap = appIconBitmap,
+                                bitmap = iconBmp,
                                 contentDescription = "应用图标",
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -3145,6 +3160,20 @@ private val OpenSourceDependencies = listOf(
         author = "Square, Inc.",
         url = "https://github.com/square/okhttp",
         details = "高效可靠的现代 HTTP / HTTP/2 网络客户端，用于云端多模态 AI 图标重绘通信。",
+    ),
+    OpenSourceEntry(
+        name = "AndroidSVG",
+        license = "Apache-2.0",
+        author = "Paul LeBeau",
+        url = "https://github.com/BigBadaboom/androidsvg",
+        details = "原生 Android SVG 矢量图形解析与 Canvas 渲染引擎，用于云端 AI 矢量图标光栅化。",
+    ),
+    OpenSourceEntry(
+        name = "apksig (Android APK Signer)",
+        license = "Apache-2.0",
+        author = "Google / Android Open Source Project",
+        url = "https://android.googlesource.com/platform/tools/apksig",
+        details = "Android 官方 APK Signature Scheme v1 / v2 / v3 签名库，用于普通模式设备端自签名构建图标包。",
     ),
 )
 
@@ -3668,6 +3697,7 @@ private fun DiagnosticLogSubPage(
                 itemsIndexed(
                     items = displayedEntries,
                     key = { _, entry -> "diag_entry_${entry.id}" },
+                    contentType = { _, _ -> "diag_row" },
                 ) { idx, entry ->
                     val headerColor = when (entry.level) {
                         "CRASH", "ERROR" -> if (isDarkTheme) Color(0xFFFF6B6B) else Color(0xFFD32F2F)

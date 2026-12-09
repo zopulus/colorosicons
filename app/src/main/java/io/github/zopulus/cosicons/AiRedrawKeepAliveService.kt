@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Lightweight `dataSync` foreground service active strictly while one or more AI icon redraw
@@ -21,15 +22,12 @@ class AiRedrawKeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        val count = intent?.getIntExtra(EXTRA_ACTIVE_COUNT, 1)?.coerceAtLeast(1) ?: 1
+        val count = desiredActiveCount.get().takeIf { it > 0 }
+            ?: intent?.getIntExtra(EXTRA_ACTIVE_COUNT, 1)?.coerceAtLeast(1)
+            ?: 1
         ensureChannel()
         val notification = buildSilentNotification(count)
-        runCatching {
+        val startedOk = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -39,10 +37,51 @@ class AiRedrawKeepAliveService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        }.onFailure {
-            stopSelf()
+        }.isSuccess
+        if (!startedOk) {
+            synchronized(serviceLock) {
+                hasPendingStart = false
+                isServiceRunning = false
+            }
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        synchronized(serviceLock) {
+            hasPendingStart = false
+            if (desiredActiveCount.get() <= 0) {
+                isServiceRunning = false
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                stopSelf(startId)
+            } else {
+                isServiceRunning = true
+            }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int) {
+        stopForegroundOnTimeout(startId)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopForegroundOnTimeout(startId)
+    }
+
+    private fun stopForegroundOnTimeout(startId: Int) {
+        synchronized(serviceLock) {
+            hasPendingStart = false
+            isServiceRunning = false
+        }
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf(startId)
+    }
+
+    override fun onDestroy() {
+        synchronized(serviceLock) {
+            hasPendingStart = false
+            isServiceRunning = false
+        }
+        super.onDestroy()
     }
 
     private fun ensureChannel() {
@@ -89,20 +128,34 @@ class AiRedrawKeepAliveService : Service() {
         private const val CHANNEL_ID = "ai_redraw_bg_channel"
         private const val NOTIFICATION_ID = 17015
         private const val ACTION_START = "io.github.zopulus.cosicons.AI_KEEPALIVE_START"
-        private const val ACTION_STOP = "io.github.zopulus.cosicons.AI_KEEPALIVE_STOP"
         private const val EXTRA_ACTIVE_COUNT = "active_count"
+
+        private val serviceLock = Any()
+        private val desiredActiveCount = AtomicInteger(0)
+        @Volatile
+        private var isServiceRunning = false
+        @Volatile
+        private var hasPendingStart = false
 
         fun syncActiveCount(context: Context, activeCount: Int) {
             val appCtx = context.applicationContext
-            if (activeCount > 0) {
-                val intent = Intent(appCtx, AiRedrawKeepAliveService::class.java).apply {
-                    action = ACTION_START
-                    putExtra(EXTRA_ACTIVE_COUNT, activeCount)
+            synchronized(serviceLock) {
+                val clamped = activeCount.coerceAtLeast(0)
+                desiredActiveCount.set(clamped)
+                if (clamped > 0) {
+                    hasPendingStart = true
+                    val intent = Intent(appCtx, AiRedrawKeepAliveService::class.java).apply {
+                        action = ACTION_START
+                        putExtra(EXTRA_ACTIVE_COUNT, clamped)
+                    }
+                    if (runCatching { appCtx.startForegroundService(intent) }.isFailure) {
+                        hasPendingStart = false
+                    }
+                } else if (isServiceRunning && !hasPendingStart) {
+                    isServiceRunning = false
+                    val intent = Intent(appCtx, AiRedrawKeepAliveService::class.java)
+                    runCatching { appCtx.stopService(intent) }
                 }
-                runCatching { appCtx.startForegroundService(intent) }
-            } else {
-                val intent = Intent(appCtx, AiRedrawKeepAliveService::class.java)
-                runCatching { appCtx.stopService(intent) }
             }
         }
     }

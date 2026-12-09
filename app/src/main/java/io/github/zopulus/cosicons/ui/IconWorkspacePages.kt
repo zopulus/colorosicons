@@ -68,6 +68,7 @@ import io.github.zopulus.cosicons.MainViewModel
 import io.github.zopulus.cosicons.UiState
 import io.github.zopulus.cosicons.core.AppIconEntry
 import io.github.zopulus.cosicons.core.IconPackCornerPreset
+import io.github.zopulus.cosicons.core.IconPackStyle
 import io.github.zopulus.cosicons.core.IconTargetMode
 import io.github.zopulus.cosicons.core.InstalledPackStatus
 import io.github.zopulus.cosicons.core.StagedByMode
@@ -97,13 +98,13 @@ fun OnDeviceIconPage(
     val searchDismiss = rememberPredictiveDismissState()
 
     LaunchedEffect(selecting) {
-        if (!selecting) {
+        if (selecting) {
             multiSelectDismiss.reset()
         }
     }
 
     LaunchedEffect(searching) {
-        if (!searching) {
+        if (searching) {
             searchDismiss.reset()
         }
     }
@@ -114,23 +115,40 @@ fun OnDeviceIconPage(
         }
     }
 
+    val inSearchUi = searching || searchState.isActive
+
     PredictiveDismissHandler(
         state = multiSelectDismiss,
-        enabled = selecting,
+        enabled = selecting && !inSearchUi,
         onDismiss = { vm.exitLocalMultiSelect() },
     )
 
     PredictiveDismissHandler(
         state = searchDismiss,
-        enabled = searching && !selecting,
+        enabled = searching,
         onDismiss = {
             searching = false
             vm.setLocalQuery("")
         },
     )
 
-    val unadaptedCount = remember(state.apps, isNormalMode, state.hasRoot, state.managedByMode, state.installedPackStatus, mode) {
-        state.apps.count { app ->
+    val modeApps = remember(state.apps, state.workMode) {
+        MainViewModel.filterAppsForWorkMode(state.apps, state.workMode)
+    }
+    val visibleRootStaged = remember(state.stagedByMode, modeApps, isNormalMode) {
+        if (isNormalMode) {
+            state.stagedByMode
+        } else {
+            val allowed = modeApps.mapTo(HashSet(modeApps.size)) { it.packageName }
+            StagedByMode(
+                dark = state.stagedByMode.dark.intersect(allowed),
+                artPlus = state.stagedByMode.artPlus.intersect(allowed),
+                monet = state.stagedByMode.monet.intersect(allowed),
+            )
+        }
+    }
+    val unadaptedCount = remember(modeApps, isNormalMode, state.hasRoot, state.managedByMode, state.installedPackStatus, mode) {
+        modeApps.count { app ->
             if (isNormalMode) {
                 !MainViewModel.isAppAdaptedInPack(app, mode, state.installedPackStatus)
             } else {
@@ -139,43 +157,64 @@ fun OnDeviceIconPage(
             }
         }
     }
-    val adaptedCount = (state.apps.size - unadaptedCount).coerceAtLeast(0)
+    val adaptedCount = (modeApps.size - unadaptedCount).coerceAtLeast(0)
     val stagedCount = if (isNormalMode) {
         state.packStagedByMode.forMode(mode).size
     } else {
-        state.stagedByMode.allPackages.size
+        visibleRootStaged.allPackages.size
     }
 
+    val mainListQuery = if (searching) "" else state.localQuery
     val visibleApps = remember(
-        state.apps,
+        modeApps,
         state.workMode,
         state.hasRoot,
         state.managedByMode,
-        state.stagedByMode,
+        visibleRootStaged,
         state.packStagedByMode,
         state.installedPackStatus,
         mode,
         adaptedTab,
-        state.localQuery,
+        mainListQuery,
     ) {
         MainViewModel.filterLocalApps(
-            apps = state.apps,
+            apps = modeApps,
             workMode = state.workMode,
             managed = state.managedByMode,
-            staged = state.stagedByMode,
+            staged = visibleRootStaged,
             packStaged = state.packStagedByMode,
             packStatus = state.installedPackStatus,
             targetMode = mode,
             adaptedTab = adaptedTab,
-            query = state.localQuery,
+            query = mainListQuery,
             hasRoot = state.hasRoot,
         )
     }
 
-    val searchMatchedApps = remember(state.apps, state.localQuery) {
+    val searchMatchedApps = remember(
+        modeApps,
+        state.localQuery,
+        selecting,
+        adaptedTab,
+        isNormalMode,
+        state.packStagedByMode,
+        visibleRootStaged,
+        mode,
+    ) {
         val q = state.localQuery.trim()
-        if (q.isEmpty()) emptyList()
-        else state.apps.filter { it.label.contains(q, ignoreCase = true) || it.packageName.contains(q, ignoreCase = true) }
+        if (q.isEmpty()) {
+            emptyList()
+        } else {
+            val stagedLimit: Set<String>? = if (selecting && adaptedTab == AdaptedFilterTab.STAGED) {
+                if (isNormalMode) state.packStagedByMode.forMode(mode) else visibleRootStaged.allPackages
+            } else {
+                null
+            }
+            modeApps.filter { app ->
+                (stagedLimit == null || stagedLimit.contains(app.packageName)) &&
+                    (app.label.contains(q, ignoreCase = true) || app.packageName.contains(q, ignoreCase = true))
+            }
+        }
     }
 
     val restorableSelectedPkgs = remember(
@@ -206,8 +245,8 @@ fun OnDeviceIconPage(
 
     CouiPageScaffold(
         title = if (selecting) "已选择 ${selectedSet.size} 项" else "图标补全",
-        topBarStyle = if (selecting) CouiTopBarStyle.Small else CouiTopBarStyle.MainHome,
-        navigationIconSlot = if (selecting) {
+        topBarStyle = if (selecting && !inSearchUi) CouiTopBarStyle.Small else CouiTopBarStyle.MainHome,
+        navigationIconSlot = if (selecting && !inSearchUi) {
             {
                 IconButton(onClick = { vm.exitLocalMultiSelect() }) {
                     Icon(
@@ -221,7 +260,7 @@ fun OnDeviceIconPage(
             null
         },
         actions = {
-            if (selecting) {
+            if (selecting && !inSearchUi) {
                 val allSelected = visibleApps.isNotEmpty() && visibleApps.all { it.packageName in selectedSet }
                 IconButton(onClick = { vm.selectAllLocalVisible(mode, visibleApps) }) {
                     Icon(
@@ -230,21 +269,21 @@ fun OnDeviceIconPage(
                         tint = if (allSelected) COUITheme.colorScheme.primary else COUITheme.colorScheme.labelPrimary,
                     )
                 }
-            } else if (isNormalMode) {
-                val tabPendingCount = if (mode == IconTargetMode.MONET) {
-                    state.packPendingByMode.monet.size
-                } else {
-                    state.packPendingByMode.darkAndArtCount
+            } else if (!selecting && isNormalMode) {
+                val tabPendingCount = when (mode) {
+                    IconTargetMode.MONET -> state.packPendingByMode.monet.size
+                    IconTargetMode.DARK -> state.packPendingByMode.dark.size
+                    IconTargetMode.ART_PLUS -> state.packPendingByMode.artPlus.size
                 }
-                val stylePendingCount = if (state.packUseMonet) {
-                    state.packPendingByMode.monet.size
-                } else {
-                    state.packPendingByMode.darkAndArtCount
+                val stylePendingCount = when (state.packStyle) {
+                    IconPackStyle.MONET -> state.packPendingByMode.monet.size
+                    IconPackStyle.DARK -> state.packPendingByMode.dark.size
+                    IconPackStyle.ART_PLUS -> state.packPendingByMode.artPlus.size
                 }
                 val badgeCount = if (tabPendingCount > 0) tabPendingCount else stylePendingCount
                 val installedCorner = state.installedPackStatus.cornerPreset ?: IconPackCornerPreset.ROUNDED_RECT
                 val styleOrCornerDirty = installedCorner != state.packCornerPreset ||
-                    (state.installedPackStatus.packages.isNotEmpty() && state.installedPackStatus.useMonet != state.packUseMonet)
+                    (state.installedPackStatus.packages.isNotEmpty() && state.installedPackStatus.packStyle != state.packStyle)
                 val isDirtyBlue = badgeCount > 0 || styleOrCornerDirty
                 val actionEnabled = state.busyMessage == null
 
@@ -286,7 +325,7 @@ fun OnDeviceIconPage(
                         )
                     }
                 }
-            } else {
+            } else if (!selecting) {
                 IconButton(onClick = { vm.triggerLauncherRefresh() }) {
                     Icon(
                         imageVector = COUIIcons.Refresh,
@@ -296,24 +335,22 @@ fun OnDeviceIconPage(
                 }
             }
         },
-        topBarSearchState = if (selecting) null else searchState,
+        topBarSearchState = searchState,
         searchScrollOffsetPxProvider = {
             if (searchListState.firstVisibleItemIndex > 0) 200f else searchListState.firstVisibleItemScrollOffset.toFloat()
         },
         topBarBottomContent = {
-            if (!selecting) {
-                TopAppBarSearchBar(
-                    query = state.localQuery,
-                    onQueryChange = { vm.setLocalQuery(it) },
-                    expanded = searching,
-                    onExpandedChange = { active ->
-                        searching = active
-                        if (!active) vm.setLocalQuery("")
-                    },
-                    cancelText = "取消",
-                    label = "搜索应用或包名",
-                )
-            }
+            TopAppBarSearchBar(
+                query = state.localQuery,
+                onQueryChange = { vm.setLocalQuery(it) },
+                expanded = searching,
+                onExpandedChange = { active ->
+                    searching = active
+                    if (!active) vm.setLocalQuery("")
+                },
+                cancelText = "取消",
+                label = "搜索应用或包名",
+            )
         },
         extraBottomPadding = hostBottomPadding,
         bottomBar = {
@@ -339,7 +376,7 @@ fun OnDeviceIconPage(
                             FloatingEditToolbarItem(
                                 onClick = { vm.buildAndInstallPackForMode(mode) },
                                 icon = COUIIcons.Ok,
-                                label = if (state.installedPackStatus.isInstalled) "更新图标包" else "安装图标包",
+                                label = if (state.installedPackStatus.packages.isNotEmpty()) "更新图标包" else "安装图标包",
                                 enabled = stagedCount > 0,
                             )
                         } else {
@@ -402,10 +439,10 @@ fun OnDeviceIconPage(
         },
     ) { scope ->
         Box(modifier = Modifier.fillMaxSize()) {
-            if (selecting || searchState.isContentVisible) {
+            if (!inSearchUi || searchState.isContentVisible) {
                 CouiLazyPageList(
                     scope = scope,
-                    modifier = if (selecting) Modifier else Modifier.topAppBarSearchContent(searchState),
+                    modifier = if (selecting && !inSearchUi) Modifier else Modifier.topAppBarSearchContent(searchState),
                     listState = mainListState,
                 ) {
                     item(key = "local_mode_segment") {
@@ -477,6 +514,7 @@ fun OnDeviceIconPage(
                                 CompanionPackSummaryCard(
                                     mode = mode,
                                     packStaged = state.packStagedByMode,
+                                    packPending = state.packPendingByMode,
                                     cornerPreset = state.packCornerPreset,
                                     installedStatus = state.installedPackStatus,
                                     onRequestClear = { showClearConfirm = true },
@@ -484,7 +522,7 @@ fun OnDeviceIconPage(
                                 )
                             } else {
                                 StagedModuleSummaryCard(
-                                    staged = state.stagedByMode,
+                                    staged = visibleRootStaged,
                                     onRequestClear = { showClearConfirm = true },
                                     onExportAll = { vm.exportStagedModule(onlySelected = false) },
                                 )
@@ -535,20 +573,17 @@ fun OnDeviceIconPage(
                         val stagedForModeSet = if (isNormalMode) {
                             state.packStagedByMode.forMode(mode)
                         } else {
-                            state.stagedByMode.forMode(mode)
+                            visibleRootStaged.forMode(mode)
                         }
                         val selfOverriddenSet = if (isNormalMode) {
-                            if (state.installedPackStatus.isInstalled) {
-                                state.installedPackStatus.adaptedPackagesFor(mode)
-                            } else {
-                                emptySet()
-                            }
+                            state.installedPackStatus.adaptedPackagesFor(mode)
                         } else {
                             state.uxRestorableFor(mode)
                         }
                         itemsIndexed(
                             items = visibleApps,
                             key = { _, app -> "loc_${state.workMode.name}_${mode.name}_${adaptedTab.name}_${app.packageName}" },
+                            contentType = { _, _ -> "app_row" },
                         ) { index, app ->
                             val isStagedForCurrentMode = stagedForModeSet.contains(app.packageName)
                             val isSelfOverridden = selfOverriddenSet.contains(app.packageName)
@@ -593,7 +628,11 @@ fun OnDeviceIconPage(
                                     }
                                 },
                                 onLongClick = {
-                                    vm.enterLocalMultiSelect(app.packageName)
+                                    if (selecting) {
+                                        vm.toggleLocalSelection(mode, app.packageName)
+                                    } else {
+                                        vm.enterLocalMultiSelect(app.packageName)
+                                    }
                                 },
                                 modifier = Modifier.animateItem(
                                     fadeInSpec = couiSpring(0.28f),
@@ -606,7 +645,7 @@ fun OnDeviceIconPage(
                 }
             }
 
-            if (!selecting && searchState.isResultsVisible) {
+            if (searchState.isResultsVisible) {
                 CouiLazyPageList(
                     scope = scope,
                     connectTopBarScroll = false,
@@ -637,20 +676,17 @@ fun OnDeviceIconPage(
                         val stagedForModeSet = if (isNormalMode) {
                             state.packStagedByMode.forMode(mode)
                         } else {
-                            state.stagedByMode.forMode(mode)
+                            visibleRootStaged.forMode(mode)
                         }
                         val selfOverriddenSet = if (isNormalMode) {
-                            if (state.installedPackStatus.isInstalled) {
-                                state.installedPackStatus.adaptedPackagesFor(mode)
-                            } else {
-                                emptySet()
-                            }
+                            state.installedPackStatus.adaptedPackagesFor(mode)
                         } else {
                             state.uxRestorableFor(mode)
                         }
                         itemsIndexed(
                             items = searchMatchedApps,
                             key = { _, app -> "loc_search_${app.packageName}" },
+                            contentType = { _, _ -> "app_row" },
                         ) { index, app ->
                             val isSelfOverridden = selfOverriddenSet.contains(app.packageName)
                             val isStagedForCurrentMode = stagedForModeSet.contains(app.packageName)
@@ -659,6 +695,8 @@ fun OnDeviceIconPage(
                                 index = index,
                                 totalCount = searchMatchedApps.size,
                                 vm = vm,
+                                selecting = selecting,
+                                checked = selectedSet.contains(app.packageName),
                                 showColorOsBadge = app.hasOfficialFor(mode),
                                 showAndroidBadge = MainViewModel.isAppNativelyAdapted(app, mode),
                                 badgesGrayed = isSelfOverridden,
@@ -668,9 +706,20 @@ fun OnDeviceIconPage(
                                     null
                                 },
                                 onClick = {
-                                    searching = false
-                                    vm.setLocalQuery("")
-                                    vm.openOnDevicePreview(app, mode)
+                                    if (selecting) {
+                                        vm.toggleLocalSelection(mode, app.packageName)
+                                    } else {
+                                        searching = false
+                                        vm.setLocalQuery("")
+                                        vm.openOnDevicePreview(app, mode)
+                                    }
+                                },
+                                onLongClick = {
+                                    if (selecting) {
+                                        vm.toggleLocalSelection(mode, app.packageName)
+                                    } else {
+                                        vm.enterLocalMultiSelectFromSearch(app.packageName)
+                                    }
                                 },
                             )
                         }
@@ -728,27 +777,37 @@ fun OnDeviceIconPage(
 }
 
 @Composable
-private fun CompanionPackSummaryCard(
+internal fun CompanionPackSummaryCard(
     mode: IconTargetMode,
     packStaged: StagedByMode,
+    packPending: StagedByMode = StagedByMode(),
     cornerPreset: IconPackCornerPreset,
     installedStatus: InstalledPackStatus,
     onRequestClear: () -> Unit,
     onInstallOrUpdate: () -> Unit,
 ) {
-    val isMonetTab = mode == IconTargetMode.MONET
-    val titleText = if (isMonetTab) {
-        "莫奈图标包（${packStaged.monet.size} 项）"
+    val targetStyle = IconPackStyle.fromTargetMode(mode)
+    val stagedInMode = packStaged.forMode(mode)
+    val pendingInMode = packPending.forMode(mode)
+    val installedInMode = installedStatus.adaptedPackagesFor(mode)
+    val canClear = if (installedInMode.isNotEmpty()) {
+        pendingInMode.isNotEmpty() || (stagedInMode - installedInMode).isNotEmpty()
     } else {
-        "亮暗跟随图标包（ART+ ${packStaged.artPlus.size} · 暗色 ${packStaged.dark.size}）"
+        stagedInMode.isNotEmpty()
+    }
+    val installedCorner = installedStatus.cornerPreset ?: IconPackCornerPreset.ROUNDED_RECT
+    val titleText = when (targetStyle) {
+        IconPackStyle.DARK -> "暗色图标包（${packStaged.dark.size} 项）"
+        IconPackStyle.ART_PLUS -> "ART+ 图标包（${packStaged.artPlus.size} 项）"
+        IconPackStyle.MONET -> "莫奈图标包（${packStaged.monet.size} 项）"
     }
     val statusHint = when {
         installedStatus.packages.isEmpty() ->
-            "圆角：${cornerPreset.title} · 写入后随系统亮暗模式自动切换"
-        installedStatus.useMonet != isMonetTab ->
-            "当前已装为「${if (installedStatus.useMonet) "莫奈" else "亮暗跟随"}」，点击写入即可切换覆盖"
-        installedStatus.cornerPreset != null && installedStatus.cornerPreset != cornerPreset ->
-            "圆角已切换为「${cornerPreset.title}」，点击写入即可更新生效"
+            "圆角：${cornerPreset.title} · 风格：${targetStyle.title}"
+        installedStatus.packStyle != targetStyle ->
+            "当前为「${installedStatus.packStyle.title}」，点击写入切换"
+        installedCorner != cornerPreset ->
+            "圆角已改为「${cornerPreset.title}」，点击写入生效"
         else ->
             "圆角：${cornerPreset.title} · 已生效 ${installedStatus.packages.size} 项"
     }
@@ -781,6 +840,7 @@ private fun CompanionPackSummaryCard(
             ) {
                 TextButton(
                     text = "清空当前",
+                    enabled = canClear,
                     onClick = onRequestClear,
                     modifier = Modifier.weight(1f),
                 )
@@ -856,7 +916,7 @@ fun CloudAiAppListPage(
     val cloudSearchDismiss = rememberPredictiveDismissState()
 
     LaunchedEffect(searching) {
-        if (!searching) {
+        if (searching) {
             cloudSearchDismiss.reset()
         }
     }
@@ -876,8 +936,11 @@ fun CloudAiAppListPage(
         },
     )
 
-    val filteredApps = remember(state.apps, state.cloudQuery) {
-        MainViewModel.filterCloudApps(state.apps, state.cloudQuery)
+    val modeApps = remember(state.apps, state.workMode) {
+        MainViewModel.filterAppsForWorkMode(state.apps, state.workMode)
+    }
+    val filteredApps = remember(modeApps, state.cloudQuery, state.workMode) {
+        MainViewModel.filterCloudApps(modeApps, state.cloudQuery, state.workMode)
     }
     var showClearAllAiHistoryDialog by remember { mutableStateOf(false) }
 
@@ -934,7 +997,7 @@ fun CloudAiAppListPage(
                                 InfiniteProgressIndicator()
                             }
                         }
-                    } else if (state.apps.isEmpty()) {
+                    } else if (modeApps.isEmpty()) {
                         item(key = "cloud_empty") {
                             EmptyState(
                                 title = "暂无可重绘应用",
@@ -945,13 +1008,14 @@ fun CloudAiAppListPage(
                         }
                     } else {
                         itemsIndexed(
-                            items = state.apps,
+                            items = modeApps,
                             key = { _, app -> "cloud_app_${app.packageName}" },
+                            contentType = { _, _ -> "app_row" },
                         ) { index, app ->
                             CouiGroupedAppRow(
                                 app = app,
                                 index = index,
-                                totalCount = state.apps.size,
+                                totalCount = modeApps.size,
                                 vm = vm,
                                 onClick = { onOpenCloudChat(app) },
                             )
@@ -991,6 +1055,7 @@ fun CloudAiAppListPage(
                         itemsIndexed(
                             items = filteredApps,
                             key = { _, app -> "cloud_search_${app.packageName}" },
+                            contentType = { _, _ -> "app_row" },
                         ) { index, app ->
                             CouiGroupedAppRow(
                                 app = app,

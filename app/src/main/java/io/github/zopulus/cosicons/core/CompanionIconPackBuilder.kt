@@ -15,10 +15,8 @@ import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
 import android.graphics.PorterDuffXfermode
-import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
-import android.graphics.Typeface
 import android.net.Uri
 import android.os.Environment
 import android.provider.Settings
@@ -44,7 +42,6 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.spec.PKCS8EncodedKeySpec
 import java.text.SimpleDateFormat
-import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.Properties
@@ -111,54 +108,116 @@ enum class IconPackCornerPreset(
     }
 }
 
+enum class IconPackStyle(
+    val title: String,
+    val summary: String,
+    val appFilterTag: String,
+) {
+    DARK(
+        title = "暗色图标",
+        summary = "使用暗色风格图标",
+        appFilterTag = "DARK",
+    ),
+    ART_PLUS(
+        title = "ART+ 图标",
+        summary = "使用 ART+ 风格图标",
+        appFilterTag = "ART_PLUS",
+    ),
+    MONET(
+        title = "莫奈取色",
+        summary = "随系统壁纸动态取色",
+        appFilterTag = "MONET",
+    );
+
+    val isMonet: Boolean get() = this == MONET
+
+    val targetMode: IconTargetMode
+        get() = when (this) {
+            DARK -> IconTargetMode.DARK
+            ART_PLUS -> IconTargetMode.ART_PLUS
+            MONET -> IconTargetMode.MONET
+        }
+
+    companion object {
+        fun fromTargetMode(mode: IconTargetMode): IconPackStyle = when (mode) {
+            IconTargetMode.DARK -> DARK
+            IconTargetMode.ART_PLUS -> ART_PLUS
+            IconTargetMode.MONET -> MONET
+        }
+
+        fun fromStoredName(raw: String?, legacyUseMonet: Boolean = false): IconPackStyle = when (raw) {
+            "MONET" -> MONET
+            "ART_PLUS", "ART_ONLY" -> ART_PLUS
+            "DARK", "DARK_ONLY", "DAY_NIGHT" -> DARK
+            else -> if (legacyUseMonet) MONET else DARK
+        }
+    }
+}
+
 @Immutable
 data class InstalledPackStatus(
-    val isInstalled: Boolean = true,
-    val useMonet: Boolean = false,
+    val packStyle: IconPackStyle = IconPackStyle.DARK,
     val cornerPreset: IconPackCornerPreset? = null,
     val packages: Set<String> = emptySet(),
     val darkPackages: Set<String> = emptySet(),
     val artPlusPackages: Set<String> = emptySet(),
     val monetPackages: Set<String> = emptySet(),
-    val versionCode: Long = 0L,
-    val isListedBySystem: Boolean? = null,
 ) {
     fun adaptedPackagesFor(mode: IconTargetMode): Set<String> = when (mode) {
-        IconTargetMode.DARK -> if (!useMonet) darkPackages else emptySet()
-        IconTargetMode.ART_PLUS -> if (!useMonet) artPlusPackages else emptySet()
-        IconTargetMode.MONET -> if (useMonet) monetPackages else emptySet()
+        IconTargetMode.DARK -> if (packStyle == IconPackStyle.DARK) darkPackages else emptySet()
+        IconTargetMode.ART_PLUS -> if (packStyle == IconPackStyle.ART_PLUS) artPlusPackages else emptySet()
+        IconTargetMode.MONET -> if (packStyle == IconPackStyle.MONET) monetPackages else emptySet()
     }
 }
 
 data class NormalPackImportSummary(
     val appCount: Int,
-    val restoredUseMonet: Boolean? = null,
+    val restoredPackStyle: IconPackStyle? = null,
     val restoredCornerPreset: IconPackCornerPreset? = null,
-    val importedDarkOrArt: Boolean = false,
+    val importedDark: Boolean = false,
+    val importedArt: Boolean = false,
     val importedMonet: Boolean = false,
-)
+    val legacyDisallowMonet: Boolean = false,
+) {
+    fun resolveEffectivePackStyle(currentStyle: IconPackStyle): IconPackStyle {
+        restoredPackStyle?.let { return it }
+        val currentAllowed = !(legacyDisallowMonet && currentStyle == IconPackStyle.MONET)
+        val currentImported = currentAllowed && when (currentStyle) {
+            IconPackStyle.DARK -> importedDark
+            IconPackStyle.ART_PLUS -> importedArt
+            IconPackStyle.MONET -> importedMonet
+        }
+        return when {
+            currentImported -> currentStyle
+            importedDark -> IconPackStyle.DARK
+            importedArt -> IconPackStyle.ART_PLUS
+            importedMonet -> IconPackStyle.MONET
+            else -> currentStyle
+        }
+    }
+}
 
 internal data class AppFilterItemEntry(
     val component: String,
     val drawableName: String,
     val modesTag: String = "",
-    val isCalendarPrefix: Boolean = false,
 )
 
 /**
  * Self-contained Icon Pack engine allowing **this APK itself (`io.github.zopulus.cosicons`)**
- * to serve directly as a native ColorOS 17 (`OplusIconPackManager` / `OplusIconPackUtil`) and
+ * to serve directly as a native ColorOS (`OplusIconPackManager` / `OplusIconPackUtil`) and
  * standard Android (`ADW` / `Nova` / `Go`) icon pack without installing any separate companion app.
  *
- * Supports automatic system Light / Dark mode switching (`CONFIG_UI_MODE` `0x0200`):
- * - When `useMonet == false`: Light mode displays staged `ART+` icons (`drawable-nodpi`), Dark mode
- *   displays staged `暗色` icons (`drawable-night-nodpi`), and apps staged in only one mode display
- *   their unhooked original app icon in the opposite mode so neither style leaks into the wrong mode.
- * - When `useMonet == true`: Light & Dark modes dynamically switch between Light Monet and Dark Monet.
+ * Supports three independent styles ([IconPackStyle.DARK], [IconPackStyle.ART_PLUS], [IconPackStyle.MONET])
+ * plus global shape masking ([IconPackCornerPreset]).
  */
 object CompanionIconPackBuilder {
 
     private const val ICON_SIZE_PX = 240
+
+    @Volatile
+    internal var testLastApkUpdateMsOverride: Long? = null
+    internal val testPackDirScanCount = java.util.concurrent.atomic.AtomicInteger(0)
     private const val ZIPALIGN_EXTRA_HEADER_ID = 0xD935
     // Must be >= 1980-01-02 in all timezones so OpenJDK/ART ZipEntry.setTime() uses pure 32-bit DOS time
     // instead of injecting a 9-byte 0x5455 Extended Timestamp extra header that shifts 16KB .so alignment.
@@ -170,27 +229,26 @@ object CompanionIconPackBuilder {
     private const val DYNAMIC_NIGHT_PATH_PREFIX = "res/drawable-night-nodpi/ic_pack_u"
     private const val SELF_PLACEHOLDER_DRAWABLE = "ic_pack_self"
     private const val ANDROID_ATTR_VERSION_CODE = 0x0101021b
+    private const val SPEC_PUBLIC = 0x40000000
     private const val SPEC_PUBLIC_UI_MODE = 0x40000200 // SPEC_PUBLIC (0x40000000) | ActivityInfo.CONFIG_UI_MODE (0x0200)
-
-    private val DYNAMIC_CALENDAR_PACKAGES = setOf(
-        "com.coloros.calendar",
-        "com.oplus.calendar",
-        "com.oneplus.calendar",
-        "com.android.calendar",
-        "com.google.android.calendar",
-    )
-
-    fun isDynamicCalendarPackage(pkg: String): Boolean =
-        DYNAMIC_CALENDAR_PACKAGES.contains(pkg.lowercase(Locale.US))
 
     private fun packStageRoot(context: Context): File =
         File(context.filesDir, "iconpack_stage").apply { mkdirs() }
+
+    private fun installedBaselineRoot(context: Context): File =
+        File(context.filesDir, "iconpack_installed_baseline")
+
+    private fun resolveLastApkUpdateMs(context: Context): Long =
+        testLastApkUpdateMsOverride ?: runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+        }.getOrDefault(0L)
 
     private fun modeDir(context: Context, mode: IconTargetMode): File =
         File(packStageRoot(context), mode.name.lowercase()).apply { mkdirs() }
 
     fun scanPackStage(context: Context): StagedByMode {
         fun scanMode(mode: IconTargetMode): Set<String> {
+            testPackDirScanCount.incrementAndGet()
             val dir = File(packStageRoot(context), mode.name.lowercase())
             if (!dir.isDirectory) return emptySet()
             val out = HashSet<String>()
@@ -217,11 +275,12 @@ object CompanionIconPackBuilder {
         context: Context,
         installed: InstalledPackStatus = queryInstalledPackStatus(context),
     ): StagedByMode {
-        val lastApkUpdateMs = runCatching {
+        val lastApkUpdateMs = testLastApkUpdateMsOverride ?: runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
         }.getOrDefault(0L)
 
         fun scanPendingFor(mode: IconTargetMode): Set<String> {
+            testPackDirScanCount.incrementAndGet()
             val dir = File(packStageRoot(context), mode.name.lowercase())
             if (!dir.isDirectory) return emptySet()
             val installedForMode = installed.adaptedPackagesFor(mode)
@@ -256,9 +315,6 @@ object CompanionIconPackBuilder {
                 darkTintWhite = props.getProperty("dark_tint_white")?.toBooleanStrictOrNull(),
                 artRatio = props.getProperty("art_ratio")?.toFloatOrNull(),
                 monetRatio = props.getProperty("monet_ratio")?.toFloatOrNull(),
-                darkCustomArtwork = props.getProperty("dark_custom")?.toBooleanStrictOrNull() == true,
-                artCustomArtwork = props.getProperty("art_custom")?.toBooleanStrictOrNull() == true,
-                monetCustomArtwork = props.getProperty("monet_custom")?.toBooleanStrictOrNull() == true,
             )
         }.getOrDefault(StagedPkgMeta())
     }
@@ -269,7 +325,6 @@ object CompanionIconPackBuilder {
         mode: IconTargetMode,
         safeRatio: Float?,
         brandTintWhite: Boolean?,
-        customArtwork: Boolean = false,
     ) {
         val dir = File(packStageRoot(context), "_meta").apply { mkdirs() }
         val metaFile = File(dir, "$pkg.properties")
@@ -283,15 +338,12 @@ object CompanionIconPackBuilder {
                 if (brandTintWhite != null) {
                     props.setProperty("dark_tint_white", brandTintWhite.toString())
                 }
-                props.setProperty("dark_custom", customArtwork.toString())
             }
             IconTargetMode.ART_PLUS -> {
                 if (safeRatio != null) props.setProperty("art_ratio", safeRatio.toString())
-                props.setProperty("art_custom", customArtwork.toString())
             }
             IconTargetMode.MONET -> {
                 if (safeRatio != null) props.setProperty("monet_ratio", safeRatio.toString())
-                props.setProperty("monet_custom", customArtwork.toString())
             }
         }
         runCatching {
@@ -306,6 +358,17 @@ object CompanionIconPackBuilder {
         mode: IconTargetMode,
     ) {
         val targetFile = File(modeDir(context, mode), "$pkg.png")
+        val lastApkUpdateMs = resolveLastApkUpdateMs(context)
+        if (targetFile.isFile && lastApkUpdateMs > 0L && targetFile.lastModified() <= lastApkUpdateMs) {
+            val baseDir = File(installedBaselineRoot(context), mode.name.lowercase()).apply { mkdirs() }
+            val baseFile = File(baseDir, "$pkg.png")
+            if (!baseFile.isFile || baseFile.lastModified() < targetFile.lastModified()) {
+                runCatching {
+                    targetFile.copyTo(baseFile, overwrite = true)
+                    baseFile.setLastModified(targetFile.lastModified())
+                }
+            }
+        }
         when (mode) {
             IconTargetMode.DARK -> writePng(bundle.darkPack240, targetFile)
             IconTargetMode.ART_PLUS -> writePng(bundle.artPreview240, targetFile)
@@ -326,17 +389,57 @@ object CompanionIconPackBuilder {
         }
     }
 
+    private fun stripMetaKeysForMode(metaFile: File, mode: IconTargetMode) {
+        if (!metaFile.isFile) return
+        runCatching {
+            val props = Properties()
+            metaFile.inputStream().use { props.load(it) }
+            when (mode) {
+                IconTargetMode.DARK -> {
+                    props.remove("dark_ratio")
+                    props.remove("dark_tint_white")
+                    props.remove("dark_custom")
+                }
+                IconTargetMode.ART_PLUS -> {
+                    props.remove("art_ratio")
+                    props.remove("art_custom")
+                }
+                IconTargetMode.MONET -> {
+                    props.remove("monet_ratio")
+                    props.remove("monet_custom")
+                }
+            }
+            if (props.isEmpty) {
+                metaFile.delete()
+            } else {
+                FileOutputStream(metaFile).use { props.store(it, null) }
+            }
+        }
+    }
+
     fun removePackStagedPackages(
         context: Context,
         packages: Collection<String>,
         mode: IconTargetMode? = null,
     ) {
+        val stageRoot = packStageRoot(context)
+        val metaDir = File(stageRoot, "_meta")
         val modes = if (mode != null) listOf(mode) else IconTargetMode.entries
         for (m in modes) {
-            val d = File(packStageRoot(context), m.name.lowercase())
+            val d = File(stageRoot, m.name.lowercase())
             if (!d.isDirectory) continue
             for (pkg in packages) {
                 File(d, "$pkg.png").delete()
+            }
+        }
+        if (metaDir.isDirectory) {
+            for (pkg in packages) {
+                val mf = File(metaDir, "$pkg.properties")
+                if (mode == null) {
+                    mf.delete()
+                } else {
+                    stripMetaKeysForMode(mf, mode)
+                }
             }
         }
     }
@@ -345,10 +448,71 @@ object CompanionIconPackBuilder {
         if (mode == null) {
             packStageRoot(context).deleteRecursively()
             packStageRoot(context).mkdirs()
+            installedBaselineRoot(context).deleteRecursively()
         } else {
             val d = modeDir(context, mode)
             d.deleteRecursively()
             d.mkdirs()
+            File(installedBaselineRoot(context), mode.name.lowercase()).deleteRecursively()
+            File(packStageRoot(context), "_meta").listFiles()
+                ?.filter { it.isFile && it.extension == "properties" }
+                ?.forEach { stripMetaKeysForMode(it, mode) }
+        }
+    }
+
+    /**
+     * Discards pending (uninstalled or modified-after-install) changes in [mode] (or across all modes
+     * when [mode] is `null`), deleting uninstalled staged entries while restoring already-installed
+     * modified entries back to their installed baseline without touching other styles' staging.
+     */
+    fun discardPendingPackChanges(
+        context: Context,
+        installed: InstalledPackStatus = queryInstalledPackStatus(context),
+        mode: IconTargetMode? = null,
+    ) {
+        val pending = scanPendingPackStage(context, installed)
+        val lastApkUpdateMs = resolveLastApkUpdateMs(context)
+        val modes = if (mode != null) listOf(mode) else IconTargetMode.entries
+        for (m in modes) {
+            val pendingForM = pending.forMode(m)
+            if (pendingForM.isEmpty()) continue
+            val installedForM = installed.adaptedPackagesFor(m)
+            val uninstalledToRemove = pendingForM - installedForM
+            if (uninstalledToRemove.isNotEmpty()) {
+                removePackStagedPackages(context, uninstalledToRemove, m)
+            }
+            val modifiedInstalled = pendingForM.intersect(installedForM)
+            if (modifiedInstalled.isNotEmpty()) {
+                val baseDir = File(installedBaselineRoot(context), m.name.lowercase())
+                val stageDir = modeDir(context, m)
+                val needApkHydration = HashSet<String>()
+                for (pkg in modifiedInstalled) {
+                    val baseFile = File(baseDir, "$pkg.png")
+                    val stageFile = File(stageDir, "$pkg.png")
+                    if (baseFile.isFile && baseFile.length() > 0L &&
+                        (lastApkUpdateMs <= 0L || baseFile.lastModified() <= lastApkUpdateMs)
+                    ) {
+                        baseFile.copyTo(stageFile, overwrite = true)
+                        if (lastApkUpdateMs > 0L) {
+                            runCatching { stageFile.setLastModified(lastApkUpdateMs) }
+                        }
+                        baseFile.delete()
+                    } else {
+                        stageFile.delete()
+                        stripMetaKeysForMode(File(File(packStageRoot(context), "_meta"), "$pkg.properties"), m)
+                        needApkHydration.add(pkg)
+                    }
+                }
+                if (needApkHydration.isNotEmpty()) {
+                    recoverInstalledApkDrawablesToTemp(
+                        context = context,
+                        installed = installed,
+                        targetPkgs = needApkHydration,
+                        fallbackDir = packStageRoot(context),
+                        outAllPkgs = HashSet(),
+                    )
+                }
+            }
         }
     }
 
@@ -410,35 +574,6 @@ object CompanionIconPackBuilder {
         return out
     }
 
-    /**
-     * Renders the target app's true unhooked original icon at 240x240 directly from its APK resources
-     * (via [PureIconScanner.extractRawLayers]), so apps staged in only one mode (e.g. ART+ only or Dark only)
-     * cleanly display their original app icon when the system switches to the other mode.
-     */
-    private fun renderUnhookedOriginalAppIcon240(context: Context, pkg: String): Bitmap {
-        PureIconScanner.extractRawLayers(context, pkg)?.let { layers ->
-            val p = layers.preview240
-            val out = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(out)
-            if (!layers.isAdaptive) {
-                // Match ColorOS OplusIconPackDelegate default white plate (#FFFBFBFB) if legacy icon has transparent corners
-                val cAlpha = (p.getPixel(0, 0) ushr 24) and 0xFF
-                if (cAlpha < 240) {
-                    canvas.drawColor(0xFFFBFBFB.toInt())
-                }
-            }
-            val src = if (p.width == ICON_SIZE_PX && p.height == ICON_SIZE_PX) p
-            else Bitmap.createScaledBitmap(p, ICON_SIZE_PX, ICON_SIZE_PX, true)
-            canvas.drawBitmap(src, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-            if (src !== p) src.recycle()
-            layers.recycleAll()
-            return out
-        }
-        val fallback = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888)
-        Canvas(fallback).drawColor(0xFFFBFBFB.toInt())
-        return fallback
-    }
-
     private fun writePng(bmp: Bitmap, file: File) {
         file.parentFile?.mkdirs()
         FileOutputStream(file).buffered().use { out ->
@@ -447,32 +582,17 @@ object CompanionIconPackBuilder {
     }
 
     /**
-     * Queries ColorOS `OplusPackageManager.getIconPackList()` via reflection to verify whether
-     * `system_server` currently lists this app in the desktop icon pack picker.
-     */
-    fun queryColorOsIconPackListMembership(context: Context): Boolean? = runCatching {
-        val cls = Class.forName("android.content.pm.OplusPackageManager")
-        val instance = cls.getConstructor(Context::class.java).newInstance(context)
-        val method = cls.getDeclaredMethod("getIconPackList").apply { isAccessible = true }
-        val list = method.invoke(instance) as? List<*> ?: return@runCatching null
-        list.any { item ->
-            (item as? android.content.pm.ApplicationInfo)?.packageName == context.packageName
-        }
-    }.getOrNull()
-
-    /**
      * Reads the active icon pack state baked directly into **this application's own `@xml/appfilter`**.
      */
     fun queryInstalledPackStatus(context: Context): InstalledPackStatus {
         val pm = context.packageManager
-        val verCode = runCatching { pm.getPackageInfo(context.packageName, 0).longVersionCode }.getOrDefault(0L)
-        val listed = queryColorOsIconPackListMembership(context)
         return runCatching {
+            val hidePhoneMgrTarget = PureIconScanner.isPhoneManagerTargetHiddenBehindShell(pm)
             val allPkgs = HashSet<String>()
             val darkPkgs = HashSet<String>()
             val artPkgs = HashSet<String>()
             val monetPkgs = HashSet<String>()
-            var useMonet = false
+            var detectedStyle = IconPackStyle.DARK
             var detectedCorner: IconPackCornerPreset? = null
             context.resources.getXml(R.xml.appfilter).use { parser ->
                 var ev = parser.eventType
@@ -482,20 +602,19 @@ object CompanionIconPackBuilder {
                             "resources" -> {
                                 val styleAttr = parser.getAttributeValue(null, "cosicons_style")
                                     ?: parser.getAttributeValue(null, "cosicons_mode")
-                                useMonet = styleAttr == "MONET"
+                                detectedStyle = if (styleAttr == "INITIAL") {
+                                    IconPackStyle.DARK
+                                } else {
+                                    IconPackStyle.fromStoredName(styleAttr)
+                                }
                                 if (styleAttr != "INITIAL") {
                                     parser.getAttributeValue(null, "cosicons_corner")?.let { c ->
                                         detectedCorner = IconPackCornerPreset.fromStoredName(c)
                                     }
                                 }
                             }
-                            "item", "calendar" -> {
-                                val isCal = parser.name == "calendar"
-                                val refName = if (isCal) {
-                                    parser.getAttributeValue(null, "prefix").orEmpty()
-                                } else {
-                                    parser.getAttributeValue(null, "drawable").orEmpty()
-                                }
+                            "item" -> {
+                                val refName = parser.getAttributeValue(null, "drawable").orEmpty()
                                 val comp = parser.getAttributeValue(null, "component").orEmpty()
                                 val modesAttr = parser.getAttributeValue(null, "modes").orEmpty()
                                 if (refName.isNotEmpty() &&
@@ -503,13 +622,19 @@ object CompanionIconPackBuilder {
                                     comp.startsWith("ComponentInfo{") && comp.endsWith("}")
                                 ) {
                                     val inner = comp.substring(14, comp.length - 1)
-                                    val pkg = inner.substringBefore('/')
+                                    val rawPkg = inner.substringBefore('/')
+                                    val pkg = if (hidePhoneMgrTarget && rawPkg == PureIconScanner.PKG_PHONE_MANAGER_TARGET) {
+                                        PureIconScanner.PKG_PHONE_MANAGER_SHELL
+                                    } else {
+                                        rawPkg
+                                    }
                                     if (RootDeployer.isUserIconPackage(pkg, context.packageName)) {
                                         allPkgs.add(pkg)
                                         if (modesAttr.isEmpty()) {
-                                            if (useMonet) monetPkgs.add(pkg) else {
-                                                darkPkgs.add(pkg)
-                                                artPkgs.add(pkg)
+                                            when (detectedStyle) {
+                                                IconPackStyle.MONET -> monetPkgs.add(pkg)
+                                                IconPackStyle.DARK -> darkPkgs.add(pkg)
+                                                IconPackStyle.ART_PLUS -> artPkgs.add(pkg)
                                             }
                                         } else {
                                             if (modesAttr.contains("DARK")) darkPkgs.add(pkg)
@@ -525,50 +650,41 @@ object CompanionIconPackBuilder {
                 }
             }
             InstalledPackStatus(
-                isInstalled = true,
-                useMonet = useMonet,
+                packStyle = detectedStyle,
                 cornerPreset = detectedCorner,
                 packages = allPkgs,
                 darkPackages = darkPkgs,
                 artPlusPackages = artPkgs,
                 monetPackages = monetPkgs,
-                versionCode = verCode,
-                isListedBySystem = listed,
             )
         }.getOrElse {
-            InstalledPackStatus(
-                isInstalled = true,
-                versionCode = verCode,
-                isListedBySystem = listed,
-            )
+            InstalledPackStatus()
         }
     }
 
     /**
      * Builds a self-updating APK of **this application itself (`io.github.zopulus.cosicons`)**
-     * with automatic Day/Night (`drawable-nodpi` + `drawable-night-nodpi`) configuration switching:
-     * - When [useMonet] is `true`: packs staged Monet icons with Light Monet for day and Dark Monet for night.
-     * - When [useMonet] is `false`: packs staged ART+ icons for day (`notnight`) and Dark icons for night,
-     *   using the unhooked original app icon whenever only one of the two modes was staged for an app.
+     * for the chosen Normal Mode [IconPackStyle] (`DARK`, `ART_PLUS`, or `MONET`) and [cornerPreset].
      */
     fun buildSignedIconPackApk(
         context: Context,
-        useMonet: Boolean,
+        packStyle: IconPackStyle,
         cornerPreset: IconPackCornerPreset,
         overrideStyleTag: String? = null,
         hydrateMissingFromInstalled: Boolean = true,
     ): Result<File> = runCatching {
+        val useMonet = packStyle.isMonet
         val sourceApk = File(context.applicationInfo.sourceDir)
         require(sourceApk.isFile) { "无法读取当前应用安装包路径" }
 
         if (hydrateMissingFromInstalled && overrideStyleTag != "INITIAL") {
             val installed = queryInstalledPackStatus(context)
-            if (installed.packages.isNotEmpty() && installed.useMonet == useMonet) {
+            if (installed.packages.isNotEmpty() && installed.packStyle == packStyle) {
                 val stagedNow = scanPackStage(context)
-                val missing = if (useMonet) {
-                    installed.monetPackages - stagedNow.monet
-                } else {
-                    (installed.darkPackages - stagedNow.dark) + (installed.artPlusPackages - stagedNow.artPlus)
+                val missing = when (packStyle) {
+                    IconPackStyle.MONET -> installed.monetPackages - stagedNow.monet
+                    IconPackStyle.DARK -> installed.darkPackages - stagedNow.dark
+                    IconPackStyle.ART_PLUS -> installed.artPlusPackages - stagedNow.artPlus
                 }
                 if (missing.isNotEmpty()) {
                     recoverInstalledApkDrawablesToTemp(
@@ -597,13 +713,16 @@ object CompanionIconPackBuilder {
         val drawableNames = ArrayList<String>()
         val lightPaths = ArrayList<String>()
         val lightPayloads = ArrayList<ByteArray>()
-        val nightPaths = ArrayList<String>()
-        val nightPayloads = ArrayList<ByteArray>()
+        val nightPaths = ArrayList<String?>()
+        val nightPayloads = ArrayList<ByteArray?>()
         val appFilterItems = ArrayList<AppFilterItemEntry>()
 
         val maskPath240 = cornerPreset.createScaledMaskPath(ICON_SIZE_PX.toFloat())
-        val selfLightLogoBytes = renderPackLogoPngBytes(context, maskPath240, nightMode = false)
-        val selfNightLogoBytes = renderPackLogoPngBytes(context, maskPath240, nightMode = true)
+        val selfLogoBytes = renderPackLogoPngBytes(
+            context = context,
+            maskPath240 = maskPath240,
+            nightMode = packStyle == IconPackStyle.DARK,
+        )
         val selfComp = ComponentName(context.packageName, "${context.packageName}.MainActivity").flattenToString()
 
         // Global shape mask for unadapted desktop icons when Hyperellipse or Circle is selected
@@ -612,8 +731,8 @@ object CompanionIconPackBuilder {
             drawableNames.add(GLOBAL_SHAPE_MASK_DRAWABLE)
             lightPaths.add("res/drawable-nodpi/$GLOBAL_SHAPE_MASK_DRAWABLE.png")
             lightPayloads.add(maskBytes)
-            nightPaths.add("res/drawable-night-nodpi/$GLOBAL_SHAPE_MASK_DRAWABLE.png")
-            nightPayloads.add(maskBytes)
+            nightPaths.add(null)
+            nightPayloads.add(null)
             GLOBAL_SHAPE_MASK_DRAWABLE
         } else {
             null
@@ -623,7 +742,6 @@ object CompanionIconPackBuilder {
             pkg: String,
             resName: String,
             modesTag: String,
-            isCalendarPrefix: Boolean = false,
         ) {
             val launchIntent = Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
@@ -631,30 +749,42 @@ object CompanionIconPackBuilder {
             val activities = runCatching { pm.queryIntentActivities(launchIntent, 0) }.getOrNull().orEmpty()
             if (activities.isNotEmpty()) {
                 val emitted = HashSet<String>()
+                val uxTargetPkg = PureIconScanner.resolveUxIconTargetPackage(pm, pkg)
                 for (ri in activities) {
                     val actName = ri.activityInfo?.name ?: continue
                     val compStr = ComponentName(pkg, actName).flattenToString()
                     if (emitted.add(compStr)) {
-                        appFilterItems.add(AppFilterItemEntry("ComponentInfo{$compStr}", resName, modesTag, isCalendarPrefix))
+                        appFilterItems.add(AppFilterItemEntry("ComponentInfo{$compStr}", resName, modesTag))
+                    }
+                    if (uxTargetPkg != pkg) {
+                        val mappedAct = PureIconScanner.resolvePhoneManagerAliasActivityName(actName)
+                        val aliasCompStr = ComponentName(uxTargetPkg, mappedAct).flattenToString()
+                        if (emitted.add(aliasCompStr)) {
+                            appFilterItems.add(AppFilterItemEntry("ComponentInfo{$aliasCompStr}", resName, modesTag))
+                        }
                     }
                 }
             } else {
-                appFilterItems.add(AppFilterItemEntry("ComponentInfo{$pkg}", resName, modesTag, isCalendarPrefix))
+                appFilterItems.add(AppFilterItemEntry("ComponentInfo{$pkg}", resName, modesTag))
             }
         }
 
+        val isInitialClean = overrideStyleTag == "INITIAL"
         var adaptedIndex = 0
-        var calendarIndex = 0
         if (useMonet) {
             val lightBgColor = runCatching { ContextCompat.getColor(context, android.R.color.system_accent1_100) }.getOrDefault(0xFFE2ECF5.toInt())
             val lightFgColor = runCatching { ContextCompat.getColor(context, android.R.color.system_accent1_700) }.getOrDefault(0xFF3E546D.toInt())
             val darkBgColor = runCatching { ContextCompat.getColor(context, android.R.color.system_neutral1_800) }.getOrDefault(0xFF262D35.toInt())
             val darkFgColor = runCatching { ContextCompat.getColor(context, android.R.color.system_accent1_200) }.getOrDefault(0xFFB8CFE8.toInt())
 
-            val monetFiles = modeDir(context, IconTargetMode.MONET).listFiles()
-                ?.filter { it.isFile && it.extension == "png" }
-                ?.sortedBy { it.nameWithoutExtension }
-                .orEmpty()
+            val monetFiles = if (isInitialClean) {
+                emptyList()
+            } else {
+                modeDir(context, IconTargetMode.MONET).listFiles()
+                    ?.filter { it.isFile && it.extension == "png" }
+                    ?.sortedBy { it.nameWithoutExtension }
+                    .orEmpty()
+            }
 
             if (monetFiles.none { it.nameWithoutExtension == context.packageName }) {
                 val (selfMonetLight, selfMonetNight) = renderSelfMonetPackLogoPair(
@@ -676,36 +806,6 @@ object CompanionIconPackBuilder {
 
             monetFiles.forEach { file ->
                 val pkg = file.nameWithoutExtension
-                val meta = if (isDynamicCalendarPackage(pkg)) loadPackStageMeta(context, pkg) else null
-                if (meta != null && !meta.monetCustomArtwork) {
-                    calendarIndex += 1
-                    val calPrefix = String.format("%scal%02d_", DYNAMIC_DRAWABLE_PREFIX, calendarIndex)
-                    val savedRatio = meta.monetRatio ?: 0.72f
-                    val scale = (savedRatio / 0.72f).coerceIn(0.70f, 1.25f)
-                    for (day in 1..31) {
-                        val alphaBmp = renderDynamicCalendarMonetAlpha240(day, scale)
-                        val (lb, nb) = try {
-                            val lightBmp = bakeMonetVariant240(alphaBmp, lightBgColor, lightFgColor)
-                            val darkBmp = bakeMonetVariant240(alphaBmp, darkBgColor, darkFgColor)
-                            val lBytes = try { maskBitmapToPngBytes(lightBmp, maskPath240) } finally { lightBmp.recycle() }
-                            val nBytes = try { maskBitmapToPngBytes(darkBmp, maskPath240) } finally { darkBmp.recycle() }
-                            lBytes to nBytes
-                        } finally {
-                            alphaBmp.recycle()
-                        }
-                        val dayResName = "$calPrefix$day"
-                        drawableNames.add(dayResName)
-                        lightPaths.add("res/drawable-nodpi/$dayResName.png")
-                        lightPayloads.add(lb)
-                        nightPaths.add("res/drawable-night-nodpi/$dayResName.png")
-                        nightPayloads.add(nb)
-                    }
-                    val todayDay = Calendar.getInstance().get(Calendar.DAY_OF_MONTH).coerceIn(1, 31)
-                    appendAppLauncherComponents(pkg, calPrefix, "MONET", isCalendarPrefix = true)
-                    appendAppLauncherComponents(pkg, "$calPrefix$todayDay", "MONET", isCalendarPrefix = false)
-                    return@forEach
-                }
-
                 val rawBmp = SafeBitmaps.decodeFile(file, maxEdge = 1024) ?: return@forEach
                 val (lightBytes, nightBytes) = try {
                     val alphaMaskBmp = extractMonetAlphaMask240(rawBmp)
@@ -731,101 +831,45 @@ object CompanionIconPackBuilder {
                 appendAppLauncherComponents(pkg, resName, "MONET")
             }
         } else {
-            val artMap = modeDir(context, IconTargetMode.ART_PLUS).listFiles()
-                ?.filter { it.isFile && it.extension == "png" }
-                ?.associateBy { it.nameWithoutExtension }
-                .orEmpty()
-            val darkMap = modeDir(context, IconTargetMode.DARK).listFiles()
-                ?.filter { it.isFile && it.extension == "png" }
-                ?.associateBy { it.nameWithoutExtension }
-                .orEmpty()
-            val allPkgs = (artMap.keys + darkMap.keys).toSortedSet()
+            val isDarkStyle = packStyle == IconPackStyle.DARK
+            val targetMode = if (isDarkStyle) IconTargetMode.DARK else IconTargetMode.ART_PLUS
+            val modesTag = if (isDarkStyle) "DARK" else "ART_PLUS"
+            val stageMap = if (isInitialClean) {
+                emptyMap()
+            } else {
+                modeDir(context, targetMode).listFiles()
+                    ?.filter { it.isFile && it.extension == "png" }
+                    ?.associateBy { it.nameWithoutExtension }
+                    .orEmpty()
+            }
+            val allPkgs = stageMap.keys.toSortedSet()
 
             if (!allPkgs.contains(context.packageName)) {
                 val selfDynamicName = "${DYNAMIC_DRAWABLE_PREFIX}self"
                 drawableNames.add(selfDynamicName)
                 lightPaths.add("res/drawable-nodpi/$selfDynamicName.png")
-                lightPayloads.add(selfLightLogoBytes)
-                nightPaths.add("res/drawable-night-nodpi/$selfDynamicName.png")
-                nightPayloads.add(selfNightLogoBytes)
+                lightPayloads.add(selfLogoBytes)
+                nightPaths.add(null)
+                nightPayloads.add(null)
                 appFilterItems.add(AppFilterItemEntry("ComponentInfo{$selfComp}", selfDynamicName))
             }
 
             for (pkg in allPkgs) {
-                val artFile = artMap[pkg]
-                val darkFile = darkMap[pkg]
-                val calMeta = if (isDynamicCalendarPackage(pkg) && (artFile != null || darkFile != null)) {
-                    loadPackStageMeta(context, pkg)
-                } else {
-                    null
-                }
-                if (calMeta != null && !calMeta.artCustomArtwork && !calMeta.darkCustomArtwork) {
-                    val hasArt = artFile != null
-                    val hasDark = darkFile != null
-                    val modesTag = when {
-                        hasArt && hasDark -> "DARK,ART_PLUS"
-                        hasDark -> "DARK"
-                        else -> "ART_PLUS"
-                    }
-                    val lightScale = ((calMeta.artRatio ?: 0.72f) / 0.72f).coerceIn(0.70f, 1.25f)
-                    val darkScale = ((calMeta.darkRatio ?: 0.72f) / 0.72f).coerceIn(0.70f, 1.25f)
-                    calendarIndex += 1
-                    val calPrefix = String.format("%scal%02d_", DYNAMIC_DRAWABLE_PREFIX, calendarIndex)
-                    for (day in 1..31) {
-                        val lightCalBmp = renderDynamicCalendarColor240(day, nightMode = false, scale = lightScale)
-                        val nightCalBmp = if (hasDark) {
-                            renderDynamicCalendarColor240(day, nightMode = true, scale = darkScale)
-                        } else {
-                            renderDynamicCalendarColor240(day, nightMode = false, scale = lightScale)
-                        }
-                        val lb = try { maskBitmapToPngBytes(lightCalBmp, maskPath240) } finally { lightCalBmp.recycle() }
-                        val nb = try { maskBitmapToPngBytes(nightCalBmp, maskPath240) } finally { nightCalBmp.recycle() }
-                        val dayResName = "$calPrefix$day"
-                        drawableNames.add(dayResName)
-                        lightPaths.add("res/drawable-nodpi/$dayResName.png")
-                        lightPayloads.add(lb)
-                        nightPaths.add("res/drawable-night-nodpi/$dayResName.png")
-                        nightPayloads.add(nb)
-                    }
-                    val todayDay = Calendar.getInstance().get(Calendar.DAY_OF_MONTH).coerceIn(1, 31)
-                    appendAppLauncherComponents(pkg, calPrefix, modesTag, isCalendarPrefix = true)
-                    appendAppLauncherComponents(pkg, "$calPrefix$todayDay", modesTag, isCalendarPrefix = false)
-                    continue
-                }
-
-                val artBmp = artFile?.let { SafeBitmaps.decodeFile(it, maxEdge = 1024) }
-                val darkBmp = darkFile?.let { SafeBitmaps.decodeFile(it, maxEdge = 1024) }
-                if (artBmp == null && darkBmp == null) continue
-
-                var origBmp: Bitmap? = null
-                fun getOrLoadOrig(): Bitmap {
-                    origBmp?.let { return it }
-                    return renderUnhookedOriginalAppIcon240(context, pkg).also { origBmp = it }
-                }
-
-                val (lightBytes, nightBytes) = try {
-                    val effectiveLightBmp = artBmp ?: getOrLoadOrig()
-                    val effectiveNightBmp = darkBmp ?: getOrLoadOrig()
-                    maskBitmapToPngBytes(effectiveLightBmp, maskPath240) to
-                        maskBitmapToPngBytes(effectiveNightBmp, maskPath240)
+                val stageFile = stageMap[pkg] ?: continue
+                val stagedBmp = SafeBitmaps.decodeFile(stageFile, maxEdge = 1024) ?: continue
+                val iconBytes = try {
+                    maskBitmapToPngBytes(stagedBmp, maskPath240)
                 } finally {
-                    artBmp?.recycle()
-                    darkBmp?.recycle()
-                    origBmp?.recycle()
+                    stagedBmp.recycle()
                 }
 
-                val modesTag = when {
-                    artBmp != null && darkBmp != null -> "DARK,ART_PLUS"
-                    darkBmp != null -> "DARK"
-                    else -> "ART_PLUS"
-                }
                 adaptedIndex += 1
                 val resName = String.format("%s%04d", DYNAMIC_DRAWABLE_PREFIX, adaptedIndex)
                 drawableNames.add(resName)
                 lightPaths.add("res/drawable-nodpi/$resName.png")
-                lightPayloads.add(lightBytes)
-                nightPaths.add("res/drawable-night-nodpi/$resName.png")
-                nightPayloads.add(nightBytes)
+                lightPayloads.add(iconBytes)
+                nightPaths.add(null)
+                nightPayloads.add(null)
                 appendAppLauncherComponents(pkg, resName, modesTag)
             }
         }
@@ -834,9 +878,9 @@ object CompanionIconPackBuilder {
             val anchorName = "${DYNAMIC_DRAWABLE_PREFIX}0000"
             drawableNames.add(anchorName)
             lightPaths.add("res/drawable-nodpi/$anchorName.png")
-            lightPayloads.add(selfLightLogoBytes)
-            nightPaths.add("res/drawable-night-nodpi/$anchorName.png")
-            nightPayloads.add(selfNightLogoBytes)
+            lightPayloads.add(selfLogoBytes)
+            nightPaths.add(null)
+            nightPayloads.add(null)
         }
 
         val signerPk8 = context.assets.open("self_signer.pk8").use { it.readBytes() }
@@ -853,8 +897,8 @@ object CompanionIconPackBuilder {
             unsignedOutApk = unsignedApk,
             appFilterEntryPath = appFilterEntryPath,
             selfDrawableEntryPath = selfDrawableEntryPath,
-            selfDrawablePngBytes = selfLightLogoBytes,
-            useMonet = useMonet,
+            selfDrawablePngBytes = selfLogoBytes,
+            packStyle = packStyle,
             cornerPreset = cornerPreset,
             overrideStyleTag = overrideStyleTag,
             globalMaskDrawable = globalMaskName,
@@ -869,11 +913,6 @@ object CompanionIconPackBuilder {
         signApkV1V2V3(unsignedApk, signedApk, signerPk8, signerDer)
         unsignedApk.delete()
 
-        context.getSharedPreferences("monet_prefs", Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("pending_self_pack_toast", true)
-            .apply()
-
         signedApk
     }
 
@@ -883,18 +922,18 @@ object CompanionIconPackBuilder {
         appFilterEntryPath: String,
         selfDrawableEntryPath: String?,
         selfDrawablePngBytes: ByteArray?,
-        useMonet: Boolean,
+        packStyle: IconPackStyle,
         cornerPreset: IconPackCornerPreset,
         overrideStyleTag: String? = null,
         globalMaskDrawable: String? = null,
         newDrawableNames: List<String>,
         newLightPaths: List<String>,
         newLightPayloads: List<ByteArray>,
-        newNightPaths: List<String>,
-        newNightPayloads: List<ByteArray>,
+        newNightPaths: List<String?>,
+        newNightPayloads: List<ByteArray?>,
         appFilterItems: List<AppFilterItemEntry>,
     ) {
-        val styleName = overrideStyleTag ?: if (useMonet) "MONET" else "DAY_NIGHT"
+        val styleName = overrideStyleTag ?: packStyle.appFilterTag
         val appFilterAxmlBytes = buildBinaryAppFilterXml(
             styleName = styleName,
             cornerName = cornerPreset.name,
@@ -968,7 +1007,7 @@ object CompanionIconPackBuilder {
                         }
                     }
 
-                    // 7. Append newly generated STORED 4-byte aligned Day (nodpi) & Night (night-nodpi) drawables
+                    // 7. Append newly generated STORED 4-byte aligned Day (nodpi) & optional Night (night-nodpi) drawables
                     for (i in newLightPaths.indices) {
                         putStoredAlignedBytes(
                             zos = zos,
@@ -979,11 +1018,13 @@ object CompanionIconPackBuilder {
                         )
                     }
                     for (i in newNightPaths.indices) {
+                        val nightPath = newNightPaths[i] ?: continue
+                        val nightData = newNightPayloads[i] ?: continue
                         putStoredAlignedBytes(
                             zos = zos,
                             counting = counting,
-                            name = newNightPaths[i],
-                            data = newNightPayloads[i],
+                            name = nightPath,
+                            data = nightData,
                             alignment = 4,
                         )
                     }
@@ -1032,7 +1073,8 @@ object CompanionIconPackBuilder {
     fun launchApkInstaller(context: Context, apkFile: File) {
         context.getSharedPreferences("monet_prefs", Context.MODE_PRIVATE)
             .edit()
-            .putBoolean("pending_self_pack_toast", true)
+            .putLong("pending_self_pack_toast_at_ms", System.currentTimeMillis())
+            .remove("pending_self_pack_toast")
             .apply()
         val uri = FileProvider.getUriForFile(
             context,
@@ -1158,9 +1200,6 @@ object CompanionIconPackBuilder {
         }
     }
 
-    internal fun maskBitmapToPngBytes(src: Bitmap, preset: IconPackCornerPreset): ByteArray =
-        maskBitmapToPngBytes(src, preset.createScaledMaskPath(ICON_SIZE_PX.toFloat()))
-
     private fun maskBitmapToPngBytes(src: Bitmap, maskPath240: Path): ByteArray {
         val scaled = if (src.width == ICON_SIZE_PX && src.height == ICON_SIZE_PX) {
             src
@@ -1205,88 +1244,6 @@ object CompanionIconPackBuilder {
         return baos.toByteArray()
     }
 
-    internal fun renderDynamicCalendarColor240(
-        dayOfMonth: Int,
-        nightMode: Boolean,
-        scale: Float = 1f,
-    ): Bitmap {
-        val out = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        if (nightMode) {
-            UnifiedIconComposer.drawOfficialDarkPlate(canvas, ICON_SIZE_PX, ICON_SIZE_PX)
-        } else {
-            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = LinearGradient(
-                    0f,
-                    0f,
-                    0f,
-                    ICON_SIZE_PX.toFloat(),
-                    0xFFFFFFFF.toInt(),
-                    0xFFF4F6F9.toInt(),
-                    Shader.TileMode.CLAMP,
-                )
-            }
-            canvas.drawRect(0f, 0f, ICON_SIZE_PX.toFloat(), ICON_SIZE_PX.toFloat(), bgPaint)
-        }
-
-        canvas.save()
-        if (kotlin.math.abs(scale - 1f) > 0.005f) {
-            canvas.scale(scale, scale, 120f, 120f)
-        }
-
-        val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (nightMode) 0xFFFF5A5F.toInt() else 0xFFFF4D4F.toInt()
-        }
-        canvas.drawRoundRect(RectF(84f, 49f, 156f, 62f), 6.5f, 6.5f, headerPaint)
-
-        val dayStr = dayOfMonth.coerceIn(1, 31).toString()
-        val numPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            color = if (nightMode) 0xFFF2F3F5.toInt() else 0xFF1C1E22.toInt()
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            textSize = if (dayStr.length == 1) 104f else 92f
-            letterSpacing = if (dayStr.length > 1) -0.03f else 0f
-        }
-        val bounds = Rect()
-        numPaint.getTextBounds(dayStr, 0, dayStr.length, bounds)
-        val x = 120f - bounds.exactCenterX()
-        val y = 139f - bounds.exactCenterY()
-        canvas.drawText(dayStr, x, y, numPaint)
-        canvas.restore()
-        return out
-    }
-
-    internal fun renderDynamicCalendarMonetAlpha240(
-        dayOfMonth: Int,
-        scale: Float = 1f,
-    ): Bitmap {
-        val out = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        canvas.save()
-        if (kotlin.math.abs(scale - 1f) > 0.005f) {
-            canvas.scale(scale, scale, 120f, 120f)
-        }
-
-        val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xA8000000.toInt()
-        }
-        canvas.drawRoundRect(RectF(84f, 49f, 156f, 62f), 6.5f, 6.5f, headerPaint)
-
-        val dayStr = dayOfMonth.coerceIn(1, 31).toString()
-        val numPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            color = 0xFF000000.toInt()
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            textSize = if (dayStr.length == 1) 104f else 92f
-            letterSpacing = if (dayStr.length > 1) -0.03f else 0f
-        }
-        val bounds = Rect()
-        numPaint.getTextBounds(dayStr, 0, dayStr.length, bounds)
-        val x = 120f - bounds.exactCenterX()
-        val y = 139f - bounds.exactCenterY()
-        canvas.drawText(dayStr, x, y, numPaint)
-        canvas.restore()
-        return out
-    }
-
     private fun buildPlainUtf8AppFilterXml(
         styleName: String,
         cornerName: String,
@@ -1302,13 +1259,8 @@ object CompanionIconPackBuilder {
             sb.append("    <scale factor=\"").append(GLOBAL_SHAPE_SCALE_FACTOR).append("\" />\n")
         }
         for (item in items) {
-            if (item.isCalendarPrefix) {
-                sb.append("    <calendar component=\"").append(escapeXml(item.component))
-                    .append("\" prefix=\"").append(escapeXml(item.drawableName)).append("\"")
-            } else {
-                sb.append("    <item component=\"").append(escapeXml(item.component))
-                    .append("\" drawable=\"").append(escapeXml(item.drawableName)).append("\"")
-            }
+            sb.append("    <item component=\"").append(escapeXml(item.component))
+                .append("\" drawable=\"").append(escapeXml(item.drawableName)).append("\"")
             if (item.modesTag.isNotEmpty()) {
                 sb.append(" modes=\"").append(escapeXml(item.modesTag)).append("\"")
             }
@@ -1346,28 +1298,24 @@ object CompanionIconPackBuilder {
         val idxScaleTag = if (globalMaskDrawable != null) intern("scale") else -1
         val idxFactorAttr = if (globalMaskDrawable != null) intern("factor") else -1
         val idxFactorVal = if (globalMaskDrawable != null) intern(GLOBAL_SHAPE_SCALE_FACTOR) else -1
-        val hasCalendarItems = items.any { it.isCalendarPrefix }
         val idxItem = intern("item")
-        val idxCalendar = if (hasCalendarItems) intern("calendar") else -1
         val idxComponentAttr = intern("component")
         val idxDrawableAttr = intern("drawable")
-        val idxPrefixAttr = if (hasCalendarItems) intern("prefix") else -1
         val idxModesAttr = intern("modes")
         val idxStyleVal = intern(styleName)
         val idxCornerVal = intern(cornerName)
 
         data class EncodedFilterNode(
             val compIdx: Int,
-            val drawOrPrefixIdx: Int,
+            val drawIdx: Int,
             val modesIdx: Int,
-            val isCalendar: Boolean,
         )
 
         val encodedItems = items.map { entry ->
             val cIdx = intern(entry.component)
             val dIdx = intern(entry.drawableName)
             val mIdx = if (entry.modesTag.isNotEmpty()) intern(entry.modesTag) else -1
-            EncodedFilterNode(cIdx, dIdx, mIdx, entry.isCalendarPrefix)
+            EncodedFilterNode(cIdx, dIdx, mIdx)
         }
         val stringPoolBytes = buildUtf16StringPoolChunk(poolIndex.keys.toList())
 
@@ -1400,20 +1348,18 @@ object CompanionIconPackBuilder {
         }
         encodedItems.forEach { node ->
             val line = lineCursor++
-            val tagIdx = if (node.isCalendar) idxCalendar else idxItem
-            val refAttrIdx = if (node.isCalendar) idxPrefixAttr else idxDrawableAttr
             val itemAttrs = if (node.modesIdx >= 0) {
-                listOf(idxComponentAttr to node.compIdx, refAttrIdx to node.drawOrPrefixIdx, idxModesAttr to node.modesIdx)
+                listOf(idxComponentAttr to node.compIdx, idxDrawableAttr to node.drawIdx, idxModesAttr to node.modesIdx)
             } else {
-                listOf(idxComponentAttr to node.compIdx, refAttrIdx to node.drawOrPrefixIdx)
+                listOf(idxComponentAttr to node.compIdx, idxDrawableAttr to node.drawIdx)
             }
             writeAxmlStartElement(
                 out = nodesBaos,
                 lineNo = line,
-                nameIdx = tagIdx,
+                nameIdx = idxItem,
                 attrs = itemAttrs,
             )
-            writeAxmlEndElement(out = nodesBaos, lineNo = line, nameIdx = tagIdx)
+            writeAxmlEndElement(out = nodesBaos, lineNo = line, nameIdx = idxItem)
         }
         writeAxmlEndElement(out = nodesBaos, lineNo = lineCursor, nameIdx = idxResources)
         val nodesBytes = nodesBaos.toByteArray()
@@ -1528,9 +1474,10 @@ object CompanionIconPackBuilder {
         origArscBytes: ByteArray,
         newDrawableNames: List<String>,
         newLightPaths: List<String>,
-        newNightPaths: List<String>,
+        newNightPaths: List<String?>,
     ): ByteArray {
         require(newDrawableNames.size == newLightPaths.size && newDrawableNames.size == newNightPaths.size)
+        val nNew = newDrawableNames.size
         val buf = ByteBuffer.wrap(origArscBytes).order(ByteOrder.LITTLE_ENDIAN)
         check((buf.getShort(0).toInt() and 0xFFFF) == 0x0002) { "Invalid resources.arsc header" }
         val tableHdrSize = buf.getShort(2).toInt() and 0xFFFF
@@ -1544,10 +1491,21 @@ object CompanionIconPackBuilder {
         while (globalStrings.isNotEmpty() && isDynamicPackDrawablePath(globalStrings.last())) {
             globalStrings.removeAt(globalStrings.lastIndex)
         }
-        val firstLightGlobalIdx = globalStrings.size
-        globalStrings.addAll(newLightPaths)
-        val firstNightGlobalIdx = globalStrings.size
-        globalStrings.addAll(newNightPaths)
+        val lightGlobalIndices = IntArray(nNew)
+        for (i in 0 until nNew) {
+            lightGlobalIndices[i] = globalStrings.size
+            globalStrings.add(newLightPaths[i])
+        }
+        val nightGlobalIndices = IntArray(nNew) { -1 }
+        var hasAnyNightDrawable = false
+        for (i in 0 until nNew) {
+            val np = newNightPaths[i]
+            if (np != null) {
+                nightGlobalIndices[i] = globalStrings.size
+                globalStrings.add(np)
+                hasAnyNightDrawable = true
+            }
+        }
         val rebuiltGlobalPool = buildUtf16StringPoolChunk(globalStrings)
 
         // 2. Patch ResTable_package (0x0200)
@@ -1580,6 +1538,7 @@ object CompanionIconPackBuilder {
         val subStartAbs = keyStringsAbs + keyStringsSize
         val pkgEndAbs = pkgOffset + pkgOrigSize
         var baseDrawableEntries = -1
+        var foundInjectedBase = false
         var scanPos = subStartAbs
         while (scanPos + 8 <= pkgEndAbs) {
             val st = buf.getShort(scanPos).toInt() and 0xFFFF
@@ -1590,11 +1549,12 @@ object CompanionIconPackBuilder {
             if (tid == drawableTypeId) {
                 if (st == 0x0202 && baseDrawableEntries < 0) {
                     baseDrawableEntries = buf.getInt(scanPos + 12)
-                } else if (st == 0x0201 && isInjectedPackDrawableTypeChunk(buf, scanPos, sh, firstNewKeyIdx)) {
+                } else if (st == 0x0201 && !foundInjectedBase && isInjectedPackDrawableTypeChunk(buf, scanPos, sh, firstNewKeyIdx)) {
                     val entryCount = buf.getInt(scanPos + 12)
                     for (i in 0 until entryCount) {
                         if (buf.getInt(scanPos + sh + i * 4) != -1) {
                             baseDrawableEntries = i
+                            foundInjectedBase = true
                             break
                         }
                     }
@@ -1605,7 +1565,6 @@ object CompanionIconPackBuilder {
         check(baseDrawableEntries >= 0) { "Missing drawable typeSpec" }
 
         // 4. Rebuild subchunks with exact baseDrawableEntries + newDrawableNames.size
-        val nNew = newDrawableNames.size
         val targetDrawableEntries = baseDrawableEntries + nNew
         val subChunksOut = ByteArrayOutputStream(pkgOrigSize + nNew * 72 + 512)
 
@@ -1632,7 +1591,7 @@ object CompanionIconPackBuilder {
             val tid = origArscBytes[scanPos + 8].toInt() and 0xFF
 
             if (tid == drawableTypeId && st == 0x0202) {
-                // Resize ResTable_typeSpec to targetDrawableEntries with SPEC_PUBLIC | CONFIG_UI_MODE
+                // Resize ResTable_typeSpec to targetDrawableEntries; only set CONFIG_UI_MODE when a night variant exists
                 val newSpecSize = sh + targetDrawableEntries * 4
                 val specBuf = ByteBuffer.allocate(newSpecSize).order(ByteOrder.LITTLE_ENDIAN)
                 specBuf.put(origArscBytes, scanPos, sh)
@@ -1641,7 +1600,9 @@ object CompanionIconPackBuilder {
                 for (i in 0 until baseDrawableEntries) {
                     specBuf.putInt(buf.getInt(scanPos + sh + i * 4))
                 }
-                repeat(nNew) { specBuf.putInt(SPEC_PUBLIC_UI_MODE) }
+                for (i in 0 until nNew) {
+                    specBuf.putInt(if (nightGlobalIndices[i] >= 0) SPEC_PUBLIC_UI_MODE else SPEC_PUBLIC)
+                }
                 subChunksOut.write(specBuf.array())
             } else if (tid == drawableTypeId && st == 0x0201) {
                 if (!isInjectedPackDrawableTypeChunk(buf, scanPos, sh, firstNewKeyIdx)) {
@@ -1673,21 +1634,23 @@ object CompanionIconPackBuilder {
                         baseEntries = baseDrawableEntries,
                         nNew = nNew,
                         firstNewKeyIdx = firstNewKeyIdx,
-                        firstGlobalIdx = firstLightGlobalIdx,
+                        globalIndices = lightGlobalIndices,
                         isNight = false,
                     ),
                 )
-                // Dark mode chunk (drawable-night-nodpi)
-                subChunksOut.write(
-                    buildInjectedDrawableTypeChunk(
-                        drawableTypeId = drawableTypeId,
-                        baseEntries = baseDrawableEntries,
-                        nNew = nNew,
-                        firstNewKeyIdx = firstNewKeyIdx,
-                        firstGlobalIdx = firstNightGlobalIdx,
-                        isNight = true,
-                    ),
-                )
+                // Dark mode chunk (drawable-night-nodpi) — emitted only when distinct night drawables exist (Monet)
+                if (hasAnyNightDrawable) {
+                    subChunksOut.write(
+                        buildInjectedDrawableTypeChunk(
+                            drawableTypeId = drawableTypeId,
+                            baseEntries = baseDrawableEntries,
+                            nNew = nNew,
+                            firstNewKeyIdx = firstNewKeyIdx,
+                            globalIndices = nightGlobalIndices,
+                            isNight = true,
+                        ),
+                    )
+                }
             }
             scanPos += sc
         }
@@ -1748,14 +1711,15 @@ object CompanionIconPackBuilder {
         baseEntries: Int,
         nNew: Int,
         firstNewKeyIdx: Int,
-        firstGlobalIdx: Int,
+        globalIndices: IntArray,
         isNight: Boolean,
     ): ByteArray {
         val totalEntries = baseEntries + nNew
+        val presentCount = globalIndices.count { it >= 0 }
         val configSize = 64
         val hdrSize = 20 + configSize // 84 bytes
         val entriesStart = hdrSize + 4 * totalEntries
-        val chunkSize = entriesStart + 16 * nNew
+        val chunkSize = entriesStart + 16 * presentCount
         return ByteBuffer.allocate(chunkSize).order(ByteOrder.LITTLE_ENDIAN).apply {
             putShort(0x0201) // RES_TABLE_TYPE_TYPE
             putShort(hdrSize.toShort())
@@ -1780,15 +1744,25 @@ object CompanionIconPackBuilder {
             putShort(0)                    // smallestScreenWidthDp
             position(cfgStart + configSize)
             repeat(baseEntries) { putInt(-1) }
-            for (i in 0 until nNew) putInt(i * 16)
+            var written = 0
             for (i in 0 until nNew) {
+                if (globalIndices[i] >= 0) {
+                    putInt(written * 16)
+                    written++
+                } else {
+                    putInt(-1)
+                }
+            }
+            for (i in 0 until nNew) {
+                val gIdx = globalIndices[i]
+                if (gIdx < 0) continue
                 putShort(8)
                 putShort(0x0004) // FLAG_PUBLIC
                 putInt(firstNewKeyIdx + i)
                 putShort(8)
                 put(0)
                 put(0x03)        // TYPE_STRING
-                putInt(firstGlobalIdx + i)
+                putInt(gIdx)
             }
         }.array()
     }
@@ -2016,6 +1990,7 @@ object CompanionIconPackBuilder {
         packagesToRemove: Set<String>,
         fallbackCornerPreset: IconPackCornerPreset,
         targetMode: IconTargetMode? = null,
+        preferredPackStyle: IconPackStyle? = null,
     ): Result<File> = runCatching {
         val installed = queryInstalledPackStatus(context)
 
@@ -2048,18 +2023,16 @@ object CompanionIconPackBuilder {
         // Delete target packages for targetMode only (or across all modes when targetMode == null)
         removePackStagedPackages(context, packagesToRemove, mode = targetMode)
 
-        val effectiveCorner = installed.cornerPreset ?: fallbackCornerPreset
+        val effectiveStyle = preferredPackStyle ?: installed.packStyle
+        val effectiveCorner = fallbackCornerPreset
         val stagedAfter = scanPackStage(context)
-        val hasAnyActive = if (installed.useMonet) {
-            stagedAfter.monet.isNotEmpty()
-        } else {
-            stagedAfter.dark.isNotEmpty() || stagedAfter.artPlus.isNotEmpty()
-        }
+        val hasAnyActive = stagedAfter.forMode(effectiveStyle.targetMode).isNotEmpty()
+        val hasAnyStagedAnyMode = stagedAfter.allPackages.isNotEmpty()
 
-        if (!hasAnyActive && effectiveCorner == IconPackCornerPreset.ROUNDED_RECT) {
+        if (!hasAnyActive && !hasAnyStagedAnyMode && effectiveCorner == IconPackCornerPreset.ROUNDED_RECT) {
             buildSignedIconPackApk(
                 context = context,
-                useMonet = false,
+                packStyle = IconPackStyle.DARK,
                 cornerPreset = IconPackCornerPreset.ROUNDED_RECT,
                 overrideStyleTag = "INITIAL",
                 hydrateMissingFromInstalled = false,
@@ -2067,7 +2040,7 @@ object CompanionIconPackBuilder {
         } else {
             buildSignedIconPackApk(
                 context = context,
-                useMonet = installed.useMonet,
+                packStyle = effectiveStyle,
                 cornerPreset = effectiveCorner,
                 hydrateMissingFromInstalled = false,
             ).getOrThrow()
@@ -2083,7 +2056,7 @@ object CompanionIconPackBuilder {
         }
         return buildSignedIconPackApk(
             context = context,
-            useMonet = false,
+            packStyle = IconPackStyle.DARK,
             cornerPreset = IconPackCornerPreset.ROUNDED_RECT,
             overrideStyleTag = "INITIAL",
             hydrateMissingFromInstalled = false,
@@ -2096,12 +2069,11 @@ object CompanionIconPackBuilder {
 
     fun backupNormalPackData(
         context: Context,
-        useMonet: Boolean,
+        packStyle: IconPackStyle,
         cornerPreset: IconPackCornerPreset,
     ): Result<FolderBackupItem> {
         return runCatching {
-            val selfPkg = context.packageName
-        val stageRoot = packStageRoot(context)
+            val stageRoot = packStageRoot(context)
             val fallbackDir = File(context.cacheDir, "pack_backup_apk_fallback").apply {
                 deleteRecursively()
                 mkdirs()
@@ -2131,7 +2103,8 @@ object CompanionIconPackBuilder {
                     source_mode=NORMAL
                     display_time=$displayTime
                     app_count=${allPkgs.size}
-                    use_monet=$useMonet
+                    pack_style=${packStyle.name}
+                    use_monet=${packStyle.isMonet}
                     corner_preset=${cornerPreset.name}
                 """.trimIndent() + "\n"
 
@@ -2199,25 +2172,25 @@ object CompanionIconPackBuilder {
         outAllPkgs: MutableSet<String>,
     ) {
         runCatching {
+            val pm = context.packageManager
+            val hidePhoneMgrTarget = PureIconScanner.isPhoneManagerTargetHiddenBehindShell(pm)
             val pkgToDrawable = HashMap<String, String>()
-            val todayDay = Calendar.getInstance().get(Calendar.DAY_OF_MONTH).coerceIn(1, 31)
             context.resources.getXml(R.xml.appfilter).use { parser ->
                 var ev = parser.eventType
                 while (ev != XmlPullParser.END_DOCUMENT) {
-                    if (ev == XmlPullParser.START_TAG && (parser.name == "item" || parser.name == "calendar")) {
-                        val isCal = parser.name == "calendar"
-                        val drawableName = if (isCal) {
-                            val pfx = parser.getAttributeValue(null, "prefix").orEmpty()
-                            if (pfx.isNotEmpty()) "$pfx$todayDay" else ""
-                        } else {
-                            parser.getAttributeValue(null, "drawable").orEmpty()
-                        }
+                    if (ev == XmlPullParser.START_TAG && parser.name == "item") {
+                        val drawableName = parser.getAttributeValue(null, "drawable").orEmpty()
                         val comp = parser.getAttributeValue(null, "component").orEmpty()
                         if (drawableName.isNotEmpty() &&
                             drawableName != SELF_PLACEHOLDER_DRAWABLE &&
                             comp.startsWith("ComponentInfo{") && comp.endsWith("}")
                         ) {
-                            val pkg = comp.substring(14, comp.length - 1).substringBefore('/')
+                            val rawPkg = comp.substring(14, comp.length - 1).substringBefore('/')
+                            val pkg = if (hidePhoneMgrTarget && rawPkg == PureIconScanner.PKG_PHONE_MANAGER_TARGET) {
+                                PureIconScanner.PKG_PHONE_MANAGER_SHELL
+                            } else {
+                                rawPkg
+                            }
                             if (targetPkgs.contains(pkg) && !pkgToDrawable.containsKey(pkg)) {
                                 pkgToDrawable[pkg] = drawableName
                             }
@@ -2248,8 +2221,8 @@ object CompanionIconPackBuilder {
                 return out
             }
 
-            val lastApkUpdateMs = runCatching {
-                context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+            val lastApkUpdateMs = testLastApkUpdateMsOverride ?: runCatching {
+                pm.getPackageInfo(context.packageName, 0).lastUpdateTime
             }.getOrDefault(0L)
 
             fun writeRecoveredPng(bmp: Bitmap, outFile: File) {
@@ -2262,7 +2235,7 @@ object CompanionIconPackBuilder {
             for ((pkg, drawableName) in pkgToDrawable) {
                 val resId = context.resources.getIdentifier(drawableName, "drawable", context.packageName)
                 if (resId == 0) continue
-                if (installed.useMonet) {
+                if (installed.packStyle.isMonet) {
                     if (File(fallbackDir, "monet/$pkg.png").isFile) continue
                     renderRes240(lightCtx, resId)?.let { raw ->
                         val mask = extractMonetAlphaMask240(raw)
@@ -2312,15 +2285,24 @@ object CompanionIconPackBuilder {
         inputStream: InputStream,
     ): NormalPackImportSummary {
         val selfPkg = context.packageName
+        val hidePhoneMgrTarget = PureIconScanner.isPhoneManagerTargetHiddenBehindShell(context.packageManager)
+        fun normalizePkg(rawPkg: String): String =
+            if (hidePhoneMgrTarget && rawPkg == PureIconScanner.PKG_PHONE_MANAGER_TARGET) {
+                PureIconScanner.PKG_PHONE_MANAGER_SHELL
+            } else {
+                rawPkg
+            }
         val stageRoot = packStageRoot(context)
         val rootUxTemp = File(context.cacheDir, "pack_import_ux_temp").apply {
             deleteRecursively()
             mkdirs()
         }
-        var restoredUseMonet: Boolean? = null
+        var rawMetaPackStyle: String? = null
+        var legacyMetaUseMonet: Boolean? = null
         var restoredCorner: IconPackCornerPreset? = null
         val importedPkgs = HashSet<String>()
-        var importedDarkOrArt = false
+        var importedDark = false
+        var importedArt = false
         var importedMonet = false
         val rootAllowedNames = setOf("nsd.png", "rec_night.png", "recfg.png", "recbg.png", "monochrome.png")
 
@@ -2333,7 +2315,8 @@ object CompanionIconPackBuilder {
                         if (normName == "backup_meta.properties") {
                             val props = Properties()
                             props.load(zis)
-                            restoredUseMonet = props.getProperty("use_monet")?.toBooleanStrictOrNull()
+                            legacyMetaUseMonet = props.getProperty("use_monet")?.toBooleanStrictOrNull()
+                            rawMetaPackStyle = props.getProperty("pack_style")?.takeIf { it.isNotBlank() }
                             props.getProperty("corner_preset")?.let { c ->
                                 restoredCorner = IconPackCornerPreset.fromStoredName(c)
                             }
@@ -2343,22 +2326,29 @@ object CompanionIconPackBuilder {
                                 val sub = segs[1]
                                 val leaf = segs.last()
                                 if ((sub == "dark" || sub == "art_plus" || sub == "monet") && leaf.endsWith(".png")) {
-                                    val pkg = leaf.removeSuffix(".png")
-                                    if (pkg.contains('.') && pkg != selfPkg && pkg != "io.github.zopulus.colorosmonet") {
-                                        val dst = File(File(stageRoot, sub).apply { mkdirs() }, leaf)
+                                    val pkg = normalizePkg(leaf.removeSuffix(".png"))
+                                    if (pkg.contains('.') && RootDeployer.isUserIconPackage(pkg, selfPkg)) {
+                                        val dst = File(File(stageRoot, sub).apply { mkdirs() }, "$pkg.png")
                                         FileOutputStream(dst).use { zis.copyTo(it) }
                                         importedPkgs.add(pkg)
-                                        if (sub == "monet") importedMonet = true else importedDarkOrArt = true
+                                        when (sub) {
+                                            "monet" -> importedMonet = true
+                                            "dark" -> importedDark = true
+                                            "art_plus" -> importedArt = true
+                                        }
                                     }
                                 } else if (sub == "_meta" && leaf.endsWith(".properties")) {
-                                    val dst = File(File(stageRoot, "_meta").apply { mkdirs() }, leaf)
-                                    FileOutputStream(dst).use { zis.copyTo(it) }
+                                    val pkg = normalizePkg(leaf.removeSuffix(".properties"))
+                                    if (pkg.contains('.') && RootDeployer.isUserIconPackage(pkg, selfPkg)) {
+                                        val dst = File(File(stageRoot, "_meta").apply { mkdirs() }, "$pkg.properties")
+                                        FileOutputStream(dst).use { zis.copyTo(it) }
+                                    }
                                 }
                             } else if (segs.size >= 2 && normName.endsWith(".png")) {
                                 val pngName = segs.last()
-                                val pkg = segs[segs.size - 2]
+                                val pkg = normalizePkg(segs[segs.size - 2])
                                 if (rootAllowedNames.contains(pngName) && pkg.contains('.') &&
-                                    pkg != "uxicons" && pkg != selfPkg && pkg != "io.github.zopulus.colorosmonet"
+                                    pkg != "uxicons" && RootDeployer.isUserIconPackage(pkg, selfPkg)
                                 ) {
                                     val pkgDir = File(rootUxTemp, pkg).apply { mkdirs() }
                                     FileOutputStream(File(pkgDir, pngName)).use { zis.copyTo(it) }
@@ -2378,47 +2368,44 @@ object CompanionIconPackBuilder {
                 val nsdFile = File(pdir, "nsd.png")
                 val recNightFile = File(pdir, "rec_night.png")
                 if (recNightFile.isFile || nsdFile.isFile) {
-                    val out = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(out)
-                    if (recNightFile.isFile) {
-                        UnifiedIconComposer.drawOfficialDarkPlate(canvas, ICON_SIZE_PX, ICON_SIZE_PX)
-                        SafeBitmaps.decodeFile(recNightFile, maxEdge = 1024)?.let { b ->
-                            canvas.drawBitmap(b, null, RectF(0f, 0f, 240f, 240f), paint)
-                            b.recycle()
+                    val recNightBmp = if (recNightFile.isFile) SafeBitmaps.decodeFile(recNightFile, maxEdge = 1024) else null
+                    val nsdBmp = if (recNightBmp == null && nsdFile.isFile) SafeBitmaps.decodeFile(nsdFile, maxEdge = 1024) else null
+                    val srcDarkBmp = recNightBmp ?: nsdBmp
+                    if (srcDarkBmp != null) {
+                        val out = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888)
+                        val canvas = Canvas(out)
+                        if (recNightBmp != null) {
+                            UnifiedIconComposer.drawOfficialDarkPlate(canvas, ICON_SIZE_PX, ICON_SIZE_PX)
                         }
-                    } else {
-                        SafeBitmaps.decodeFile(nsdFile, maxEdge = 1024)?.let { b ->
-                            canvas.drawBitmap(b, null, RectF(0f, 0f, 240f, 240f), paint)
-                            b.recycle()
-                        }
+                        canvas.drawBitmap(srcDarkBmp, null, RectF(0f, 0f, 240f, 240f), paint)
+                        srcDarkBmp.recycle()
+                        writePng(out, File(modeDir(context, IconTargetMode.DARK), "$pkg.png"))
+                        out.recycle()
+                        importedPkgs.add(pkg)
+                        importedDark = true
                     }
-                    writePng(out, File(modeDir(context, IconTargetMode.DARK), "$pkg.png"))
-                    out.recycle()
-                    importedPkgs.add(pkg)
-                    importedDarkOrArt = true
                 }
 
                 val recFgFile = File(pdir, "recfg.png")
                 if (recFgFile.isFile) {
-                    val out = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(out)
-                    val recBgFile = File(pdir, "recbg.png")
-                    if (recBgFile.isFile) {
-                        SafeBitmaps.decodeFile(recBgFile, maxEdge = 1024)?.let { bg ->
+                    SafeBitmaps.decodeFile(recFgFile, maxEdge = 1024)?.let { fg ->
+                        val out = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888)
+                        val canvas = Canvas(out)
+                        val recBgFile = File(pdir, "recbg.png")
+                        val bg = if (recBgFile.isFile) SafeBitmaps.decodeFile(recBgFile, maxEdge = 1024) else null
+                        if (bg != null) {
                             canvas.drawBitmap(bg, null, RectF(0f, 0f, 240f, 240f), paint)
                             bg.recycle()
+                        } else {
+                            canvas.drawColor(0xFFFBFBFB.toInt())
                         }
-                    } else {
-                        canvas.drawColor(0xFFFBFBFB.toInt())
-                    }
-                    SafeBitmaps.decodeFile(recFgFile, maxEdge = 1024)?.let { fg ->
                         canvas.drawBitmap(fg, null, RectF(0f, 0f, 240f, 240f), paint)
                         fg.recycle()
+                        writePng(out, File(modeDir(context, IconTargetMode.ART_PLUS), "$pkg.png"))
+                        out.recycle()
+                        importedPkgs.add(pkg)
+                        importedArt = true
                     }
-                    writePng(out, File(modeDir(context, IconTargetMode.ART_PLUS), "$pkg.png"))
-                    out.recycle()
-                    importedPkgs.add(pkg)
-                    importedDarkOrArt = true
                 }
 
                 val monoFile = File(pdir, "monochrome.png")
@@ -2443,12 +2430,32 @@ object CompanionIconPackBuilder {
             }
 
             require(importedPkgs.isNotEmpty()) { "备份文件内未找到有效的图标数据" }
+            val candidateStyle: IconPackStyle? = when {
+                rawMetaPackStyle != null -> IconPackStyle.fromStoredName(rawMetaPackStyle, legacyMetaUseMonet == true)
+                legacyMetaUseMonet == true -> IconPackStyle.MONET
+                legacyMetaUseMonet == false -> when {
+                    importedArt && !importedDark -> IconPackStyle.ART_PLUS
+                    importedDark && !importedArt -> IconPackStyle.DARK
+                    else -> null
+                }
+                else -> null
+            }
+            val restoredPackStyle = candidateStyle?.takeIf { st ->
+                when (st) {
+                    IconPackStyle.DARK -> importedDark
+                    IconPackStyle.ART_PLUS -> importedArt
+                    IconPackStyle.MONET -> importedMonet
+                }
+            }
+            val legacyDisallowMonet = rawMetaPackStyle == null && legacyMetaUseMonet == false
             return NormalPackImportSummary(
                 appCount = importedPkgs.size,
-                restoredUseMonet = restoredUseMonet,
+                restoredPackStyle = restoredPackStyle,
                 restoredCornerPreset = restoredCorner,
-                importedDarkOrArt = importedDarkOrArt,
+                importedDark = importedDark,
+                importedArt = importedArt,
                 importedMonet = importedMonet,
+                legacyDisallowMonet = legacyDisallowMonet,
             )
         } finally {
             rootUxTemp.deleteRecursively()

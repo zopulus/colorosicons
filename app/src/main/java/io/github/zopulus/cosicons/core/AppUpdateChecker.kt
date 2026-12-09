@@ -19,7 +19,7 @@ sealed interface UpdateCheckResult {
 }
 
 object AppUpdateChecker {
-    const val APP_VERSION_DISPLAY = "v1.1"
+    const val APP_VERSION_DISPLAY = "v1.2"
     const val GITHUB_REPO_URL = "https://github.com/zopulus/colorosicons"
     const val AFDIAN_SPONSOR_URL = "https://afdian.com/a/zopulus/plan"
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/zopulus/colorosicons/releases/latest"
@@ -39,13 +39,13 @@ object AppUpdateChecker {
 
                 client.newCall(req).execute().use { resp ->
                     val code = resp.code
-                    val body = resp.body?.string().orEmpty()
                     if (code == 404) {
                         return@withContext UpdateCheckResult.NoReleaseYet
                     }
                     if (code !in 200..299) {
                         return@withContext UpdateCheckResult.Failed("HTTP $code")
                     }
+                    val body = resp.body?.string().orEmpty()
 
                     val json = JSONObject(body)
                     if (json.optBoolean("draft", false)) {
@@ -106,7 +106,8 @@ object AppUpdateChecker {
         val curIsPreview = curClean.contains("预览") ||
             curClean.contains("preview", ignoreCase = true) ||
             curClean.contains("alpha", ignoreCase = true) ||
-            curClean.contains("beta", ignoreCase = true)
+            curClean.contains("beta", ignoreCase = true) ||
+            curClean.contains("rc", ignoreCase = true)
 
         val curSemver = parseSemver(curClean)
         val remSemver = parseSemver(remClean)

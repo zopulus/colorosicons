@@ -183,7 +183,6 @@ private class CouiMainPagerState(
 class MainActivity : ComponentActivity(), InteractiveRefreshRateHost {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastInteractiveUptimeMs = 0L
-    private var lastRefreshReassertUptimeMs = 0L
     private var isTouchActive = false
     private var isPeakRefreshActive = false
 
@@ -213,9 +212,8 @@ class MainActivity : ComponentActivity(), InteractiveRefreshRateHost {
     private fun boostPeakRefreshAndScheduleIdle(forceReassert: Boolean = false) {
         val now = SystemClock.uptimeMillis()
         lastInteractiveUptimeMs = now
-        if (!isPeakRefreshActive || forceReassert || now - lastRefreshReassertUptimeMs >= 250L) {
+        if (!isPeakRefreshActive || forceReassert) {
             isPeakRefreshActive = true
-            lastRefreshReassertUptimeMs = now
             applyPreferredHighRefreshRate()
         }
         if (!isTouchActive) {
@@ -236,7 +234,10 @@ class MainActivity : ComponentActivity(), InteractiveRefreshRateHost {
                 boostPeakRefreshAndScheduleIdle(forceReassert = !isPeakRefreshActive)
             }
             MotionEvent.ACTION_MOVE -> {
-                boostPeakRefreshAndScheduleIdle()
+                lastInteractiveUptimeMs = SystemClock.uptimeMillis()
+                if (!isPeakRefreshActive) {
+                    boostPeakRefreshAndScheduleIdle()
+                }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 isTouchActive = false
@@ -297,8 +298,9 @@ class MainActivity : ComponentActivity(), InteractiveRefreshRateHost {
             }
 
             val vm: MainViewModel = viewModel()
-            val rootState by vm.state.collectAsState()
-            if (!rootState.settingsReady) return@setContent
+            val rootState = vm.state.collectAsState()
+            val workMode by remember { derivedStateOf { rootState.value.workMode } }
+            val packCornerPreset by remember { derivedStateOf { rootState.value.packCornerPreset } }
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
                 val obs = LifecycleEventObserver { _, event ->
@@ -314,8 +316,8 @@ class MainActivity : ComponentActivity(), InteractiveRefreshRateHost {
             CompositionLocalProvider(LocalSquircleEnabled provides true) {
                 COUITheme(controller = themeController) {
                     ProvideSystemIconShapes(
-                        workMode = rootState.workMode,
-                        packCornerPreset = rootState.packCornerPreset,
+                        workMode = workMode,
+                        packCornerPreset = packCornerPreset,
                     ) {
                         CouiStudioRoot(vm = vm)
                     }
@@ -327,7 +329,7 @@ class MainActivity : ComponentActivity(), InteractiveRefreshRateHost {
 
 @Composable
 fun CouiStudioRoot(
-    vm: MainViewModel = viewModel(),
+    vm: MainViewModel,
 ) {
     val context = LocalContext.current
     val hostView = LocalView.current
@@ -408,7 +410,11 @@ fun CouiStudioRoot(
 
                     entry<AppRoute.CloudChat> { route ->
                         val liveState by vm.state.collectAsState()
-                        var cachedSession by remember { mutableStateOf(liveState.cloudChatSession) }
+                        var cachedSession by remember(route.packageName) {
+                            mutableStateOf(
+                                liveState.cloudChatSession?.takeIf { it.app.packageName == route.packageName },
+                            )
+                        }
                         if (liveState.cloudChatSession?.app?.packageName == route.packageName) {
                             cachedSession = liveState.cloudChatSession
                         }

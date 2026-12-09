@@ -38,19 +38,25 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageShader
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -89,6 +95,7 @@ private enum class CropHandle {
 fun StudioImageCropDialog(
     request: StudioCropRequest?,
     isNormalMode: Boolean,
+    isApplying: Boolean = false,
     onCancel: () -> Unit,
     onConfirm: (CustomTileSlot, Bitmap) -> Unit,
 ) {
@@ -97,7 +104,24 @@ fun StudioImageCropDialog(
     if (srcBmp.isRecycled) return
     val slot = req.slot
     val imgBitmap = remember(srcBmp) { srcBmp.asImageBitmap() }
+    val context = LocalContext.current
     val density = LocalDensity.current
+    val checkerPaint = remember(density) {
+        val cellPx = with(density) { 10.dp.toPx() }.roundToInt().coerceAtLeast(2)
+        val tileSize = cellPx * 2
+        val tileBmp = Bitmap.createBitmap(tileSize, tileSize, Bitmap.Config.ARGB_8888)
+        val c = AndroidCanvas(tileBmp)
+        val p = AndroidPaint().apply { style = AndroidPaint.Style.FILL }
+        p.color = 0xFF1E2126.toInt()
+        c.drawRect(0f, 0f, tileSize.toFloat(), tileSize.toFloat(), p)
+        p.color = 0xFF2A2E35.toInt()
+        c.drawRect(0f, 0f, cellPx.toFloat(), cellPx.toFloat(), p)
+        c.drawRect(cellPx.toFloat(), cellPx.toFloat(), tileSize.toFloat(), tileSize.toFloat(), p)
+        val imgTile: ImageBitmap = tileBmp.asImageBitmap()
+        Paint().apply {
+            shader = ImageShader(imgTile, TileMode.Repeated, TileMode.Repeated)
+        }
+    }
 
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var allowOutOfBounds by remember(req) { mutableStateOf(false) }
@@ -308,6 +332,7 @@ fun StudioImageCropDialog(
             // Interactive Free-Pan / Pinch-Zoom / Corner-Frame Cropper Canvas
             Box(
                 modifier = Modifier
+                    .testTag("studio_crop_canvas")
                     .weight(1f)
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 6.dp)
@@ -350,6 +375,7 @@ fun StudioImageCropDialog(
                                     val pan = event.calculatePan()
                                     val centroid = event.calculateCentroid(useCurrent = false)
                                     if (zoom != 1f || pan != Offset.Zero) {
+                                        context.notifyInteractiveMotionForRefreshRate()
                                         val cx = vw * 0.5f
                                         val cy = vh * 0.5f
                                         val prevScale = imgScale
@@ -385,6 +411,7 @@ fun StudioImageCropDialog(
                                 } else if (pressedCount == 1) {
                                     val change = event.changes.firstOrNull { it.pressed }
                                     if (change != null && change.positionChanged()) {
+                                        context.notifyInteractiveMotionForRefreshRate()
                                         val delta = change.position - change.previousPosition
                                         if (activeHandle != CropHandle.NONE) {
                                             // Resize crop frame while preserving slot aspect ratio
@@ -494,37 +521,24 @@ fun StudioImageCropDialog(
                     reusableRectPath.reset()
                     reusableRectPath.addRect(cropRect)
 
-                    // 1. Subtle transparency checkerboard inside cropRect when out-of-bounds is allowed
+                    // 1. Subtle transparency checkerboard inside cropRect when out-of-bounds is allowed (single GPU shader quad)
                     if (allowOutOfBounds) {
-                        val cellPx = 10.dp.toPx()
-                        val cols = (cropRect.width / cellPx).toInt() + 1
-                        val rows = (cropRect.height / cellPx).toInt() + 1
                         clipPath(reusableRectPath) {
-                            drawRect(color = Color(0xFF1E2126), topLeft = cropRect.topLeft, size = cropRect.size)
-                            for (r in 0..rows) {
-                                for (c in 0..cols) {
-                                    if ((r + c) % 2 == 0) {
-                                        drawRect(
-                                            color = Color(0xFF2A2E35),
-                                            topLeft = Offset(cropRect.left + c * cellPx, cropRect.top + r * cellPx),
-                                            size = Size(cellPx, cellPx),
-                                        )
-                                    }
-                                }
+                            drawIntoCanvas { canvas ->
+                                canvas.drawRect(cropRect, checkerPaint)
                             }
                         }
                     }
 
-                    // 2. Draw user image at free-panned & scaled coordinates
-                    val drawW = (srcBmp.width * imgScale).roundToInt().coerceAtLeast(1)
-                    val drawH = (srcBmp.height * imgScale).roundToInt().coerceAtLeast(1)
-                    val drawLeft = (vw * 0.5f + panX - drawW * 0.5f).roundToInt()
-                    val drawTop = (vh * 0.5f + panY - drawH * 0.5f).roundToInt()
-                    drawImage(
-                        image = imgBitmap,
-                        dstOffset = IntOffset(drawLeft, drawTop),
-                        dstSize = IntSize(drawW, drawH),
-                    )
+                    // 2. Draw user image at sub-pixel float coordinates (zero integer rounding jitter)
+                    val drawLeft = vw * 0.5f + panX - srcBmp.width * imgScale * 0.5f
+                    val drawTop = vh * 0.5f + panY - srcBmp.height * imgScale * 0.5f
+                    withTransform({
+                        translate(left = drawLeft, top = drawTop)
+                        scale(scaleX = imgScale, scaleY = imgScale, pivot = Offset.Zero)
+                    }) {
+                        drawImage(image = imgBitmap)
+                    }
 
                     // 3. Darkened scrim outside cropRect
                     clipPath(reusableRectPath, clipOp = ClipOp.Difference) {
@@ -638,8 +652,10 @@ fun StudioImageCropDialog(
                 )
                 TextButton(
                     text = "完成裁剪",
+                    enabled = !isApplying,
                     colors = ButtonDefaults.textButtonColorsPrimary(),
                     onClick = {
+                        if (isApplying) return@TextButton
                         val cropped = exportCroppedBitmap()
                         onConfirm(slot, cropped)
                     },

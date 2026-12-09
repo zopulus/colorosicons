@@ -49,9 +49,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -63,6 +65,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -79,6 +82,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -95,6 +100,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -113,7 +119,6 @@ import io.github.suqi8.coui.kmp.basic.Scaffold
 import io.github.suqi8.coui.kmp.basic.ScrollBehavior
 import io.github.suqi8.coui.kmp.basic.SmallTopAppBar
 import io.github.suqi8.coui.kmp.basic.Text
-import io.github.suqi8.coui.kmp.basic.ToolbarPosition
 import io.github.suqi8.coui.kmp.basic.TopAppBar
 import io.github.suqi8.coui.kmp.basic.TopAppBarDefaults
 import io.github.suqi8.coui.kmp.basic.TopAppBarSearchState
@@ -181,8 +186,9 @@ val CouiCenteredSegmentTextStyle = TextStyle(
 data class SystemIconShapes(
     val icon1x1: Shape,
     val cornerFraction: Float,
-    val isCircular: Boolean = cornerFraction >= 0.46f,
 ) {
+    private val isCircular: Boolean get() = cornerFraction >= 0.46f
+
     fun capsuleShapeFor(shortSide: Dp): Shape = if (isCircular) {
         RoundedCornerShape(percent = 50)
     } else {
@@ -403,47 +409,89 @@ val CouiInfoCircleIcon: ImageVector
 @Immutable
 private class NormalizedSystemMaskShape(
     private val unitPath: Path,
+    private val pathKey: String? = null,
 ) : Shape {
-    private var cachedSize: Size = Size.Unspecified
-    private var cachedOutline: Outline? = null
+    private val cacheSizes = arrayOfNulls<Size>(4)
+    private val cacheOutlines = arrayOfNulls<Outline>(4)
+    private var cacheSlot = 0
 
     override fun createOutline(
         size: Size,
         layoutDirection: LayoutDirection,
         density: Density,
     ): Outline {
-        val existing = cachedOutline
-        if (existing != null && cachedSize == size) {
-            return existing
+        synchronized(cacheSizes) {
+            for (i in cacheSizes.indices) {
+                if (cacheSizes[i] == size) {
+                    cacheOutlines[i]?.let { return it }
+                }
+            }
         }
         val scaled = Path()
         val matrix = Matrix().apply {
             setScale(size.width.coerceAtLeast(1f), size.height.coerceAtLeast(1f))
         }
         unitPath.transform(matrix, scaled)
-        return Outline.Generic(scaled.asComposePath()).also {
-            cachedSize = size
-            cachedOutline = it
+        return Outline.Generic(scaled.asComposePath()).also { outline ->
+            synchronized(cacheSizes) {
+                cacheSizes[cacheSlot] = size
+                cacheOutlines[cacheSlot] = outline
+                cacheSlot = (cacheSlot + 1) and 3
+            }
         }
     }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is NormalizedSystemMaskShape) return false
+        return if (pathKey != null && other.pathKey != null) {
+            pathKey == other.pathKey
+        } else {
+            unitPath === other.unitPath
+        }
+    }
+
+    override fun hashCode(): Int = pathKey?.hashCode() ?: System.identityHashCode(unitPath)
 }
 
 @Immutable
 private class FractionalSquircleShape(
     private val fractionOfMinSide: Float,
 ) : Shape {
+    private val cacheSizes = arrayOfNulls<Size>(4)
+    private val cacheOutlines = arrayOfNulls<Outline>(4)
+    private var cacheSlot = 0
+
     override fun createOutline(
         size: Size,
         layoutDirection: LayoutDirection,
         density: Density,
     ): Outline {
+        synchronized(cacheSizes) {
+            for (i in cacheSizes.indices) {
+                if (cacheSizes[i] == size) {
+                    cacheOutlines[i]?.let { return it }
+                }
+            }
+        }
         val minSide = minOf(size.width, size.height).coerceAtLeast(1f)
         val radiusDp = with(density) { (minSide * fractionOfMinSide).toDp() }
-        return SquircleShape(cornerRadius = radiusDp).createOutline(size, layoutDirection, density)
+        return SquircleShape(cornerRadius = radiusDp).createOutline(size, layoutDirection, density).also { outline ->
+            synchronized(cacheSizes) {
+                cacheSizes[cacheSlot] = size
+                cacheOutlines[cacheSlot] = outline
+                cacheSlot = (cacheSlot + 1) and 3
+            }
+        }
     }
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is FractionalSquircleShape && fractionOfMinSide == other.fractionOfMinSide)
+
+    override fun hashCode(): Int = fractionOfMinSide.hashCode()
 }
 
-private fun buildShapesFromPath(rawMask: Path): SystemIconShapes? {
+private fun buildShapesFromPath(rawMask: Path, pathKey: String? = null): SystemIconShapes? {
     val bounds = RectF()
     if (!rawMask.isEmpty) {
         rawMask.computeBounds(bounds, true)
@@ -475,9 +523,8 @@ private fun buildShapesFromPath(rawMask: Path): SystemIconShapes? {
     val circular = cornerFraction >= 0.46f
 
     return SystemIconShapes(
-        icon1x1 = if (circular) CircleShape else NormalizedSystemMaskShape(unitPath),
+        icon1x1 = if (circular) CircleShape else NormalizedSystemMaskShape(unitPath, pathKey),
         cornerFraction = cornerFraction,
-        isCircular = circular,
     )
 }
 
@@ -488,13 +535,11 @@ private fun buildShapesFromCornerFraction(rawFraction: Float): SystemIconShapes 
         return SystemIconShapes(
             icon1x1 = CircleShape,
             cornerFraction = 0.50f,
-            isCircular = true,
         )
     }
     return SystemIconShapes(
         icon1x1 = FractionalSquircleShape(cf),
         cornerFraction = cf,
-        isCircular = false,
     )
 }
 
@@ -532,7 +577,7 @@ private fun resolveColorOsUxIconShapes(context: Context): SystemIconShapes? {
         val pebbleData = stylePaths?.getOrNull(2)
         if (!pebbleData.isNullOrBlank()) {
             runCatching { PathParser.createPathFromPathData(pebbleData) }.getOrNull()
-                ?.let { buildShapesFromPath(it) }
+                ?.let { buildShapesFromPath(it, pebbleData) }
                 ?.let { return it }
         }
     }
@@ -554,7 +599,7 @@ private fun resolveColorOsUxIconShapes(context: Context): SystemIconShapes? {
         val pathStr = runCatching { res.getString(presetResId) }.getOrNull()
         if (!pathStr.isNullOrBlank()) {
             runCatching { PathParser.createPathFromPathData(pathStr) }.getOrNull()
-                ?.let { buildShapesFromPath(it) }
+                ?.let { buildShapesFromPath(it, pathStr) }
                 ?.let { return it }
         }
     }
@@ -564,7 +609,7 @@ private fun resolveColorOsUxIconShapes(context: Context): SystemIconShapes? {
         val specialStr = runCatching { res.getString(0x0c040243) }.getOrNull()
         if (!specialStr.isNullOrBlank()) {
             runCatching { PathParser.createPathFromPathData(specialStr) }.getOrNull()
-                ?.let { buildShapesFromPath(it) }
+                ?.let { buildShapesFromPath(it, specialStr) }
                 ?.let { return it }
         }
     }
@@ -574,7 +619,6 @@ private fun resolveColorOsUxIconShapes(context: Context): SystemIconShapes? {
         return SystemIconShapes(
             icon1x1 = CircleShape,
             cornerFraction = 0.50f,
-            isCircular = true,
         )
     }
     if (radiusOn150 in 1..74) {
@@ -656,12 +700,11 @@ fun iconShapesForPackPreset(preset: IconPackCornerPreset): SystemIconShapes {
         return SystemIconShapes(
             icon1x1 = CircleShape,
             cornerFraction = 0.50f,
-            isCircular = true,
         )
     }
     val parsed = runCatching { PathParser.createPathFromPathData(preset.svgPath150) }.getOrNull()
     if (parsed != null) {
-        buildShapesFromPath(parsed)?.let { return it }
+        buildShapesFromPath(parsed, preset.svgPath150)?.let { return it }
     }
     return buildShapesFromCornerFraction(0.24f)
 }
@@ -791,17 +834,35 @@ private class DynamicCouiContentPadding(
 }
 
 @Stable
-class CouiPageScope(
+internal class CouiConnectedListHolder {
+    var listState by mutableStateOf<LazyListState?>(null)
+    var carriedCollapsePx by mutableFloatStateOf(0f)
+
+    fun listScrollOffsetPx(): Float {
+        val s = listState ?: return 0f
+        return if (s.firstVisibleItemIndex > 0) {
+            200f
+        } else {
+            s.firstVisibleItemScrollOffset.toFloat().coerceAtLeast(0f)
+        }
+    }
+}
+
+@Volatile
+internal var testLastTopBarEffectiveScrollPx: Float = 0f
+
+@Stable
+class CouiPageScope internal constructor(
     val contentPadding: PaddingValues,
     val scrollBehavior: ScrollBehavior,
-    val backdrop: LayerBackdrop?,
+    internal val listHolder: CouiConnectedListHolder,
+    internal val nestedScrollConnection: NestedScrollConnection,
 )
 
 @Composable
 fun CouiPageScaffold(
     title: String,
     modifier: Modifier = Modifier,
-    subtitle: String = "",
     onBack: (() -> Unit)? = null,
     navigationIconSlot: (@Composable () -> Unit)? = null,
     topBarStyle: CouiTopBarStyle = CouiTopBarStyle.Large,
@@ -811,12 +872,50 @@ fun CouiPageScaffold(
     searchScrollOffsetPxProvider: (() -> Float)? = null,
     extraBottomPadding: Dp = 0.dp,
     bottomBar: @Composable () -> Unit = {},
-    floatingToolbar: @Composable () -> Unit = {},
     content: @Composable (CouiPageScope) -> Unit,
 ) {
     val density = LocalDensity.current
     val backdrop = rememberCouiBlurBackdrop()
-    val scrollBehavior = key(topBarStyle) { COUIScrollBehavior() }
+    val expandableScrollBehavior = COUIScrollBehavior()
+    val smallScrollBehavior = COUIScrollBehavior()
+    val listHolder = remember { CouiConnectedListHolder() }
+    var lastTopBarStyle by remember { mutableStateOf(topBarStyle) }
+    val listScrollPx = listHolder.listScrollOffsetPx()
+    if (listScrollPx > 0f && listHolder.carriedCollapsePx > 0f) {
+        listHolder.carriedCollapsePx = 0f
+    }
+    if (lastTopBarStyle != topBarStyle) {
+        if (topBarStyle == CouiTopBarStyle.Small) {
+            val prevCollapsedPx = maxOf(
+                -expandableScrollBehavior.state.heightOffset,
+                -expandableScrollBehavior.state.contentOffset,
+            ).coerceAtLeast(0f)
+            listHolder.carriedCollapsePx = if (listScrollPx > 0f) 0f else prevCollapsedPx
+            smallScrollBehavior.state.contentOffset = -maxOf(listScrollPx, prevCollapsedPx)
+        } else {
+            if (listScrollPx <= 0f && listHolder.carriedCollapsePx <= 0f) {
+                expandableScrollBehavior.state.heightOffset = 0f
+                expandableScrollBehavior.state.contentOffset = 0f
+            } else {
+                val carryBackPx = maxOf(listScrollPx, listHolder.carriedCollapsePx, -smallScrollBehavior.state.contentOffset)
+                expandableScrollBehavior.state.contentOffset = -carryBackPx
+                val limit = expandableScrollBehavior.state.heightOffsetLimit
+                if (expandableScrollBehavior.state.heightOffset == 0f && limit < 0f && limit > -10_000f) {
+                    expandableScrollBehavior.state.heightOffset = limit
+                }
+            }
+            listHolder.carriedCollapsePx = 0f
+        }
+        lastTopBarStyle = topBarStyle
+    }
+    if (topBarStyle == CouiTopBarStyle.Small) {
+        smallScrollBehavior.state.contentOffset = -maxOf(listScrollPx, listHolder.carriedCollapsePx)
+    }
+    val scrollBehavior = if (topBarStyle == CouiTopBarStyle.Small) {
+        smallScrollBehavior
+    } else {
+        expandableScrollBehavior
+    }
     val materialBackdrop = rememberCouiMaterialBackdropProvider(backdrop)
     val popupMaterialBlur = rememberCouiPopupMaterialBlur(backdrop)
     val colors = COUITheme.colorScheme
@@ -824,17 +923,20 @@ fun CouiPageScaffold(
     var measuredTopBarHeightPx by remember { mutableIntStateOf(0) }
     val isSearchActive = topBarSearchState?.isActive == true
 
+    val currentEffScrollPx = if (isSearchActive && searchScrollOffsetPxProvider != null) {
+        searchScrollOffsetPxProvider()
+    } else {
+        maxOf(scrollBehavior.glowScrollOffsetPx(), listScrollPx, listHolder.carriedCollapsePx)
+    }
+    SideEffect {
+        testLastTopBarEffectiveScrollPx = currentEffScrollPx
+    }
+
     val glow: (@Composable BoxScope.() -> Unit)? = if (backdrop != null) {
         {
-            val baseGlowPx = scrollBehavior.glowScrollOffsetPx()
-            val effScrollPx = if (isSearchActive && searchScrollOffsetPxProvider != null) {
-                searchScrollOffsetPxProvider()
-            } else {
-                baseGlowPx
-            }
             TopAppBarGlow(
                 backdrop = backdrop,
-                scrollOffsetPx = effScrollPx,
+                scrollOffsetPx = currentEffScrollPx,
                 isDark = colors.isDark,
                 baseColor = colors.backgroundWithCard,
                 enabled = true,
@@ -867,7 +969,6 @@ fun CouiPageScaffold(
                     if (topBarStyle == CouiTopBarStyle.Small) {
                         SmallTopAppBar(
                             title = title,
-                            subtitle = subtitle,
                             color = barColor,
                             titleColor = colors.labelPrimary,
                             scrollBehavior = scrollBehavior,
@@ -880,7 +981,6 @@ fun CouiPageScaffold(
                         val isHome = topBarStyle == CouiTopBarStyle.MainHome
                         TopAppBar(
                             title = title,
-                            subtitle = subtitle,
                             color = barColor,
                             titleColor = colors.labelPrimary,
                             largeTitleColor = colors.labelPrimary,
@@ -907,16 +1007,6 @@ fun CouiPageScaffold(
                 bottomBar()
             }
         },
-        floatingToolbar = {
-            CompositionLocalProvider(
-                LocalCouiPageBackdrop provides backdrop,
-                LocalPopupMaterialBlur provides popupMaterialBlur,
-                LocalMaterialBackdrop provides materialBackdrop,
-            ) {
-                floatingToolbar()
-            }
-        },
-        floatingToolbarPosition = ToolbarPosition.BottomCenter,
     ) { innerPadding ->
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         val resolvedPadding = remember(innerPadding, density, extraBottomPadding, navBottom) {
@@ -928,8 +1018,32 @@ fun CouiPageScaffold(
                 navBottom = navBottom,
             )
         }
-        val scope = remember(resolvedPadding, scrollBehavior, backdrop) {
-            CouiPageScope(resolvedPadding, scrollBehavior, backdrop)
+        val wrappedConnection = remember(scrollBehavior, listHolder) {
+            val delegate = scrollBehavior.nestedScrollConnection
+            object : NestedScrollConnection {
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset =
+                    delegate.onPreScroll(available, source)
+
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource,
+                ): Offset {
+                    if (available.y > 0f && listHolder.listScrollOffsetPx() <= 0.5f && listHolder.carriedCollapsePx > 0f) {
+                        listHolder.carriedCollapsePx = (listHolder.carriedCollapsePx - available.y).coerceAtLeast(0f)
+                    }
+                    return delegate.onPostScroll(consumed, available, source)
+                }
+
+                override suspend fun onPreFling(available: Velocity): Velocity =
+                    delegate.onPreFling(available)
+
+                override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity =
+                    delegate.onPostFling(consumed, available)
+            }
+        }
+        val scope = remember(resolvedPadding, scrollBehavior, listHolder, wrappedConnection) {
+            CouiPageScope(resolvedPadding, scrollBehavior, listHolder, wrappedConnection)
         }
         Box(
             modifier = Modifier
@@ -954,6 +1068,9 @@ fun CouiLazyPageList(
     connectTopBarScroll: Boolean = true,
     content: LazyListScope.() -> Unit,
 ) {
+    if (connectTopBarScroll && scope.listHolder.listState !== listState) {
+        scope.listHolder.listState = listState
+    }
     val imeBottom = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
     val baseBottom = scope.contentPadding.calculateBottomPadding()
     val extraImePadding = (imeBottom - baseBottom).coerceAtLeast(0.dp)
@@ -971,7 +1088,7 @@ fun CouiLazyPageList(
                 .overScrollVertical()
                 .then(
                     if (connectTopBarScroll) {
-                        Modifier.nestedScroll(scope.scrollBehavior.nestedScrollConnection)
+                        Modifier.nestedScroll(scope.nestedScrollConnection)
                     } else {
                         Modifier
                     },
@@ -1210,7 +1327,7 @@ fun CouiGroupedAppRow(
         }
     }
     val summaryText = customSummary ?: app.packageName
-    val handleLongPress = !selecting && onLongClick != null
+    val handleLongPress = onLongClick != null
     var activeBadgeTip by remember(app.packageName, selecting, showColorOsBadge, showAndroidBadge) {
         mutableStateOf<AppBadgeTipKind?>(null)
     }

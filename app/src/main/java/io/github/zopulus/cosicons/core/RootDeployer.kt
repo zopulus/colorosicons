@@ -81,9 +81,6 @@ data class StagedPkgMeta(
     val darkTintWhite: Boolean? = null,
     val artRatio: Float? = null,
     val monetRatio: Float? = null,
-    val darkCustomArtwork: Boolean = false,
-    val artCustomArtwork: Boolean = false,
-    val monetCustomArtwork: Boolean = false,
 ) {
     fun ratioFor(mode: IconTargetMode): Float? = when (mode) {
         IconTargetMode.DARK -> darkRatio
@@ -104,16 +101,6 @@ data class StagedByMode(
             addAll(dark)
             addAll(artPlus)
             addAll(monet)
-        }
-    }
-
-    val darkAndArtCount: Int = when {
-        dark.isEmpty() -> artPlus.size
-        artPlus.isEmpty() -> dark.size
-        else -> {
-            var unique = dark.size
-            for (pkg in artPlus) if (pkg !in dark) unique++
-            unique
         }
     }
 
@@ -153,7 +140,17 @@ object RootDeployer {
         Thread(task, "CosIcons-shell-reader").apply { isDaemon = true }
     }
 
+    @Volatile
+    internal var testSuExecutor: ((String) -> ShellResult)? = null
+
+    @Volatile
+    internal var testUxRootOverride: String? = null
+
+    @Volatile
+    internal var testDownloadsDirOverride: File? = null
+
     fun execSu(script: String): ShellResult {
+        testSuExecutor?.let { return it(script) }
         val startedMarker = "COSICONS_SHELL_READY"
         fun execute(vararg command: String): Pair<ShellResult, Boolean> {
             val process = ProcessBuilder(*command).start()
@@ -172,8 +169,9 @@ object RootDeployer {
                 }
                 val code = process.waitFor()
                 val errors = stderr.get()
-                val started = errors.lineSequence().any { it == startedMarker }
-                return ShellResult(code, stdout.get(), errors.replace("$startedMarker\n", "")) to started
+                val started = errors.lineSequence().any { it.trim() == startedMarker }
+                val cleanErrors = errors.lineSequence().filterNot { it.trim() == startedMarker }.joinToString("\n")
+                return ShellResult(code, stdout.get(), cleanErrors) to started
             } finally {
                 process.destroy()
             }
@@ -256,6 +254,9 @@ object RootDeployer {
 
     internal fun isUserIconPackage(pkg: String, selfPkg: String): Boolean =
         isSafeUxDirName(pkg) && pkg != "com.android.launcher" && !isCosIconsSelfPackage(pkg, selfPkg)
+
+    internal fun resolveUxTargetPkg(context: Context, pkg: String): String =
+        PureIconScanner.resolveUxIconTargetPackage(context.packageManager, pkg)
 
     internal fun isSafeActivityPrefix(name: String): Boolean =
         name.isNotEmpty() && name.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '$' }
@@ -350,9 +351,31 @@ object RootDeployer {
 
         for ((pkg, rawMask) in modesCache) {
             if (isCosIconsSelfPackage(pkg, selfPkg)) continue
-            if ((rawMask and MODE_BIT_DARK) != 0) officialDark.add(pkg)
-            if ((rawMask and MODE_BIT_ART) != 0) officialArt.add(pkg)
-            if ((rawMask and MODE_BIT_MONET) != 0) officialMono.add(pkg)
+            val appInfo = runCatching { context.packageManager.getApplicationInfo(pkg, 0) }.getOrNull()
+            val isFirstParty = PureIconScanner.isOppoOfficialApp(pkg, appInfo)
+            if ((rawMask and MODE_BIT_DARK) != 0) {
+                officialDark.add(pkg)
+                if (isFirstParty) uxDark.add(pkg)
+            }
+            if ((rawMask and MODE_BIT_ART) != 0) {
+                officialArt.add(pkg)
+                if (isFirstParty) uxArt.add(pkg)
+            }
+            if ((rawMask and MODE_BIT_MONET) != 0) {
+                officialMono.add(pkg)
+                if (isFirstParty) uxMono.add(pkg)
+            }
+        }
+
+        if (resolveUxTargetPkg(context, PureIconScanner.PKG_PHONE_MANAGER_SHELL) == PureIconScanner.PKG_PHONE_MANAGER_TARGET) {
+            val src = PureIconScanner.PKG_PHONE_MANAGER_TARGET
+            val dst = PureIconScanner.PKG_PHONE_MANAGER_SHELL
+            if (officialMono.contains(src)) officialMono.add(dst)
+            if (officialDark.contains(src)) officialDark.add(dst)
+            if (officialArt.contains(src)) officialArt.add(dst)
+            if (uxMono.contains(src)) uxMono.add(dst)
+            if (uxDark.contains(src)) uxDark.add(dst)
+            if (uxArt.contains(src)) uxArt.add(dst)
         }
 
         return UxExistingState(
@@ -509,6 +532,7 @@ object RootDeployer {
     }
 
     fun detectUxRoot(): String {
+        testUxRootOverride?.let { return it }
         cachedUxRoot?.let { return it }
         val res = execSu("if [ -d /data/oplus/uxicons ]; then echo /data/oplus/uxicons; elif [ -d /data/oppo/uxicons ]; then echo /data/oppo/uxicons; else echo /data/oplus/uxicons; fi")
         val resolved = res.stdout.lineSequence().map { it.trim() }.lastOrNull { it.startsWith("/data/") }
@@ -531,14 +555,25 @@ object RootDeployer {
     )
 
     private fun scanRawUxSnapshot(): RawUxScanSnapshot? {
-        val sh = """
-            UX=/data/oplus/uxicons
-            [ -d "${'$'}UX" ] || UX=/data/oppo/uxicons
-            if [ -d "${'$'}UX" ]; then
-              find "${'$'}UX" -mindepth 1 -maxdepth 1 -type d -exec stat -c "D|%u|%n" {} + 2>/dev/null
-              find "${'$'}UX" -mindepth 2 -maxdepth 2 \( -name "*monochrome.png" -o -name "*rec_night.png" -o -name "*nsd.png" -o -name "*recfg.png" \) -exec stat -c "F|%u|%s|%n" {} + 2>/dev/null
-            fi
-        """.trimIndent()
+        val overrideUx = testUxRootOverride
+        val sh = if (overrideUx != null) {
+            """
+                UX="$overrideUx"
+                if [ -d "${'$'}UX" ]; then
+                  find "${'$'}UX" -mindepth 1 -maxdepth 1 -type d -exec stat -c "D|%u|%n" {} + 2>/dev/null
+                  find "${'$'}UX" -mindepth 2 -maxdepth 2 \( -name "*monochrome.png" -o -name "*rec_night.png" -o -name "*nsd.png" -o -name "*recfg.png" \) -exec stat -c "F|%u|%s|%n" {} + 2>/dev/null
+                fi
+            """.trimIndent()
+        } else {
+            """
+                UX=/data/oplus/uxicons
+                [ -d "${'$'}UX" ] || UX=/data/oppo/uxicons
+                if [ -d "${'$'}UX" ]; then
+                  find "${'$'}UX" -mindepth 1 -maxdepth 1 -type d -exec stat -c "D|%u|%n" {} + 2>/dev/null
+                  find "${'$'}UX" -mindepth 2 -maxdepth 2 \( -name "*monochrome.png" -o -name "*rec_night.png" -o -name "*nsd.png" -o -name "*recfg.png" \) -exec stat -c "F|%u|%s|%n" {} + 2>/dev/null
+                fi
+            """.trimIndent()
+        }
         val res = execSu(sh)
         if (res.code != 0) return null
         val dirUids = HashMap<String, Int>(256)
@@ -583,7 +618,6 @@ object RootDeployer {
 
     private const val OFFICIAL_MODES_CACHE_FILE = "official_ux_modes_v1.tsv"
     private const val SELF_UX_SYNC_MARKER = ".self_ux_dark_v4"
-    private const val LEGACY_SELF_PKG = "io.github.zopulus.colorosmonet"
     private const val MODE_BIT_DARK = 1
     private const val MODE_BIT_ART = 2
     private const val MODE_BIT_MONET = 4
@@ -597,7 +631,7 @@ object RootDeployer {
     }
 
     private fun isCosIconsSelfPackage(pkg: String, selfPkg: String): Boolean =
-        pkg == selfPkg || pkg == LEGACY_SELF_PKG
+        pkg == selfPkg
 
     private fun loadOfficialModesCache(context: Context): HashMap<String, Int> {
         val map = HashMap<String, Int>(256)
@@ -714,7 +748,6 @@ object RootDeployer {
             val res = execSu(sh)
             stageDir.deleteRecursively()
             if (res.code == 0 && res.stdout.contains("SELF_UX_OK")) {
-                File(context.filesDir, ".self_ux_dark_v2").delete()
                 File(context.filesDir, ".self_ux_dark_v3").delete()
                 marker.writeText(expectedStamp, Charsets.UTF_8)
             }
@@ -756,13 +789,10 @@ object RootDeployer {
     }
 
     fun scanUxIconStates(
-        context: Context? = null,
+        context: Context,
         managed: ManagedByMode = ManagedByMode(),
     ): UxExistingState {
         val snap = scanRawUxSnapshot() ?: return UxExistingState()
-        if (context == null) {
-            return UxExistingState()
-        }
 
         val selfPkg = context.packageName
         val reg = loadOfficialRegistry(context, forceRefresh = false)
@@ -887,13 +917,14 @@ object RootDeployer {
         }
 
         fun isStillManagedOnDisk(pkg: String, mode: IconTargetMode): Boolean {
-            if (!snap.dirUids.containsKey(pkg)) return false
-            val files = snap.filesByPkg[pkg].orEmpty()
+            val diskPkg = resolveUxTargetPkg(context, pkg)
+            if (!snap.dirUids.containsKey(diskPkg)) return false
+            val files = snap.filesByPkg[diskPkg].orEmpty()
             val modeFiles = files.filter { isModeMarkerFile(it.fileName, mode) }
             if (modeFiles.isEmpty()) return false
-            if (reg.installedPackages.contains(pkg) &&
-                reg.isOfficialPackage(context, pkg) &&
-                modeFiles.all { f -> reg.isUntouchedOfficialFile(pkg, f.fileName, f.uid, f.size) }
+            if (reg.installedPackages.contains(diskPkg) &&
+                reg.isOfficialPackage(context, diskPkg) &&
+                modeFiles.all { f -> reg.isUntouchedOfficialFile(diskPkg, f.fileName, f.uid, f.size) }
             ) {
                 return false
             }
@@ -907,6 +938,19 @@ object RootDeployer {
         if (activeManaged != managed) {
             saveManagedByMode(context, activeManaged)
         }
+        val activeDiskDark = activeManaged.dark.mapTo(HashSet()) { resolveUxTargetPkg(context, it) }
+        val activeDiskArt = activeManaged.artPlus.mapTo(HashSet()) { resolveUxTargetPkg(context, it) }
+        val activeDiskMonet = activeManaged.monet.mapTo(HashSet()) { resolveUxTargetPkg(context, it) }
+        val activeDiskAll = HashSet<String>(activeDiskDark.size + activeDiskArt.size + activeDiskMonet.size).apply {
+            addAll(activeDiskDark)
+            addAll(activeDiskArt)
+            addAll(activeDiskMonet)
+        }
+        fun activeDiskForMode(mode: IconTargetMode): Set<String> = when (mode) {
+            IconTargetMode.DARK -> activeDiskDark
+            IconTargetMode.ART_PLUS -> activeDiskArt
+            IconTargetMode.MONET -> activeDiskMonet
+        }
 
         val restDark = LinkedHashSet<String>(activeManaged.dark)
         val restArt = LinkedHashSet<String>(activeManaged.artPlus)
@@ -915,7 +959,7 @@ object RootDeployer {
 
         for ((pkg, dirUid) in snap.dirUids) {
             if (isCosIconsSelfPackage(pkg, selfPkg)) continue
-            val isUntouchedUxDesignDir = reg.uxDesignUid != null && dirUid == reg.uxDesignUid && !activeManaged.allPackages.contains(pkg)
+            val isUntouchedUxDesignDir = reg.uxDesignUid != null && dirUid == reg.uxDesignUid && !activeDiskAll.contains(pkg)
             val isInstalledOfficial = reg.installedPackages.contains(pkg) &&
                 (reg.isOfficialPackage(context, pkg) || isUntouchedUxDesignDir)
             val files = snap.filesByPkg[pkg].orEmpty()
@@ -949,13 +993,13 @@ object RootDeployer {
                     officialMono.add(pkg)
                     if (isFirstParty) uxMono.add(pkg)
                 }
-                if (isFirstParty && !activeManaged.allPackages.contains(pkg)) {
+                if (isFirstParty && !activeDiskAll.contains(pkg)) {
                     continue
                 }
                 for (mode in IconTargetMode.entries) {
                     val modeFiles = files.filter { isModeMarkerFile(it.fileName, mode) }
                     val missingOfficialModeFile = !isFirstParty && (officialMask and modeBitFor(mode)) != 0 && modeFiles.isEmpty()
-                    val modified = activeManaged.forMode(mode).contains(pkg) ||
+                    val modified = activeDiskForMode(mode).contains(pkg) ||
                         missingOfficialModeFile ||
                         modeFiles.any { f -> !reg.isUntouchedOfficialFile(pkg, f.fileName, f.uid, f.size) }
                     if (modified) {
@@ -1006,6 +1050,30 @@ object RootDeployer {
             saveOfficialModesCache(context, modesCache)
         }
 
+        if (reg.installedPackages.contains(PureIconScanner.PKG_PHONE_MANAGER_SHELL) &&
+            reg.installedPackages.contains(PureIconScanner.PKG_PHONE_MANAGER_TARGET)
+        ) {
+            val src = PureIconScanner.PKG_PHONE_MANAGER_TARGET
+            val dst = PureIconScanner.PKG_PHONE_MANAGER_SHELL
+            if (uxMono.contains(src)) uxMono.add(dst)
+            if (uxDark.contains(src)) uxDark.add(dst)
+            if (uxArt.contains(src)) uxArt.add(dst)
+            if (officialMono.contains(src)) officialMono.add(dst)
+            if (officialDark.contains(src)) officialDark.add(dst)
+            if (officialArt.contains(src)) officialArt.add(dst)
+            if (PureIconScanner.isPhoneManagerTargetHiddenBehindShell(context.packageManager)) {
+                if (restDark.remove(src)) restDark.add(dst)
+                if (restArt.remove(src)) restArt.add(dst)
+                if (restMonet.remove(src)) restMonet.add(dst)
+                if (restAll.remove(src)) restAll.add(dst)
+            } else {
+                if (restDark.contains(src)) restDark.add(dst)
+                if (restArt.contains(src)) restArt.add(dst)
+                if (restMonet.contains(src)) restMonet.add(dst)
+                if (restAll.contains(src)) restAll.add(dst)
+            }
+        }
+
         return UxExistingState(
             uxMonoPackages = uxMono,
             uxDarkPackages = uxDark,
@@ -1037,7 +1105,7 @@ object RootDeployer {
         )
     }
 
-    private fun saveManagedByMode(context: Context, m: ManagedByMode) {
+    internal fun saveManagedByMode(context: Context, m: ManagedByMode) {
         writeSetFile(File(context.filesDir, "managed_dark.txt"), m.dark)
         writeSetFile(File(context.filesDir, "managed_art.txt"), m.artPlus)
         writeSetFile(File(context.filesDir, "managed_monet.txt"), m.monet)
@@ -1069,25 +1137,27 @@ object RootDeployer {
         IconTargetMode.MONET -> "monochrome.png monochrome_1x2.png monochrome_2x1.png monochrome_2x2.png"
     }
 
-    fun hasDeployedModeOnDevice(pkg: String, mode: IconTargetMode): Boolean {
-        if (!isSafeUxDirName(pkg)) return false
+    fun hasDeployedModeOnDevice(context: Context, pkg: String, mode: IconTargetMode): Boolean {
+        val diskPkg = resolveUxTargetPkg(context, pkg)
+        if (!isSafeUxDirName(diskPkg)) return false
         val uxRoot = detectUxRoot()
         val marker = when (mode) {
             IconTargetMode.DARK -> "rec_night.png"
             IconTargetMode.ART_PLUS -> "recfg.png"
             IconTargetMode.MONET -> "monochrome.png"
         }
-        val res = execSu("if [ -f \"$uxRoot/$pkg/$marker\" ]; then echo YES; fi")
+        val res = execSu("if [ -f \"$uxRoot/$diskPkg/$marker\" ]; then echo YES; fi")
         return res.code == 0 && res.stdout.contains("YES")
     }
 
-    fun pullExistingModeFilesFromDevice(pkg: String, mode: IconTargetMode, dstDir: File): Boolean {
-        if (!isSafeUxDirName(pkg)) return false
+    fun pullExistingModeFilesFromDevice(context: Context, pkg: String, mode: IconTargetMode, dstDir: File): Boolean {
+        val diskPkg = resolveUxTargetPkg(context, pkg)
+        if (!isSafeUxDirName(diskPkg)) return false
         val uxRoot = detectUxRoot()
         val names = modeGlobList(mode).split(' ')
         if (!dstDir.exists()) dstDir.mkdirs()
         val copyCmds = names.joinToString("\n") { fn ->
-            "if [ -f \"$uxRoot/$pkg/$fn\" ]; then cp -f \"$uxRoot/$pkg/$fn\" \"${File(dstDir, fn).absolutePath}\" 2>/dev/null || true; fi"
+            "if [ -f \"$uxRoot/$diskPkg/$fn\" ]; then cp -f \"$uxRoot/$diskPkg/$fn\" \"${File(dstDir, fn).absolutePath}\" 2>/dev/null || true; fi"
         }
         val res = execSu("$copyCmds\nchmod 0666 \"${dstDir.absolutePath}\"/*.png 2>/dev/null || true\necho PULL_DONE")
         val marker = when (mode) {
@@ -1098,10 +1168,37 @@ object RootDeployer {
         return res.code == 0 && File(dstDir, marker).isFile
     }
 
-    private fun StringBuilder.appendManagedPng(source: File, destination: String) {
+    private fun StringBuilder.appendCopyPng(source: File, destination: String) {
         append("cp -f '${source.absolutePath}' '$destination'\n")
-        append("chown system:system '$destination'\n")
+        append("chown system:system '$destination' 2>/dev/null || true\n")
         append("chmod 0666 '$destination'\n")
+    }
+
+    private fun StringBuilder.appendFinalizeManagedPkgDir(dirPath: String, dirMode: String) {
+        append("chown system:system \"$dirPath\" 2>/dev/null || true\n")
+        append("chmod $dirMode \"$dirPath\"\n")
+        append("restorecon -RF \"$dirPath\" 2>/dev/null || restorecon -R \"$dirPath\" 2>/dev/null || true\n")
+    }
+
+    private fun StringBuilder.appendFirstTimeOriginalBackupIfNeeded(
+        uxRoot: String,
+        diskPkg: String,
+        backupRoot: File,
+        emittedBackupDiskPkgs: MutableSet<String>,
+    ) {
+        val pkgBackupDir = File(backupRoot, diskPkg)
+        val markerFile = File(pkgBackupDir, ".backed_up")
+        if (!markerFile.exists() && emittedBackupDiskPkgs.add(diskPkg)) {
+            pkgBackupDir.mkdirs()
+            append("if [ ! -f \"${markerFile.absolutePath}\" ]; then\n")
+            append("  if [ -d \"$uxRoot/$diskPkg\" ]; then\n")
+            append("    for original in \"$uxRoot/$diskPkg\"/*.png; do [ -f \"\$original\" ] || continue; cp -f \"\$original\" \"${pkgBackupDir.absolutePath}/\" || exit 1; done\n")
+            append("  else\n")
+            append("    touch \"${pkgBackupDir.absolutePath}/.was_absent\"\n")
+            append("  fi\n")
+            append("  touch \"${markerFile.absolutePath}\"\n")
+            append("fi\n")
+        }
     }
 
     @Synchronized
@@ -1130,39 +1227,30 @@ object RootDeployer {
         sb.append("mkdir -p \"$uxRoot\"\n")
 
         var count = 0
+        val emittedBackupDiskPkgs = HashSet<String>()
         for (pkg in packages) {
             if (!isUserIconPackage(pkg, context.packageName)) continue
+            val diskPkg = resolveUxTargetPkg(context, pkg)
+            if (!isSafeUxDirName(diskPkg)) continue
             val srcDir = File(generatedUxDir, pkg)
             val pngs = srcDir.listFiles()?.filter { it.extension == "png" && allowedNames.contains(it.name) }.orEmpty()
             if (pngs.isEmpty()) continue
             count++
 
-            val pkgBackupDir = File(backupRoot, pkg)
-            val markerFile = File(pkgBackupDir, ".backed_up")
-            if (!markerFile.exists()) {
-                pkgBackupDir.mkdirs()
-                sb.append("if [ -d \"$uxRoot/$pkg\" ]; then\n")
-                sb.append("for original in \"$uxRoot/$pkg\"/*.png; do [ -f \"\$original\" ] || continue; cp -f \"\$original\" \"${pkgBackupDir.absolutePath}/\" || exit 1; done\n")
-                sb.append("else\n")
-                sb.append("  touch \"${pkgBackupDir.absolutePath}/.was_absent\"\n")
-                sb.append("fi\n")
-                sb.append("touch \"${markerFile.absolutePath}\"\n")
-            }
+            sb.appendFirstTimeOriginalBackupIfNeeded(uxRoot, diskPkg, backupRoot, emittedBackupDiskPkgs)
 
-            sb.append("mkdir -p \"$uxRoot/$pkg\"\n")
+            sb.append("mkdir -p \"$uxRoot/$diskPkg\"\n")
             val actPrefixes = PureIconScanner.getCustomIconActivityPrefixes(context, pkg)
             for (fn in pngs.map { it.name }) {
-                sb.append("rm -f \"$uxRoot/$pkg/\"*\"_$fn\" 2>/dev/null || true\n")
+                sb.append("rm -f \"$uxRoot/$diskPkg/\"*\"_$fn\" 2>/dev/null || true\n")
             }
             for (png in pngs) {
-                sb.appendManagedPng(png, "$uxRoot/$pkg/${png.name}")
+                sb.appendCopyPng(png, "$uxRoot/$diskPkg/${png.name}")
                 for (prefix in actPrefixes) {
-                    sb.appendManagedPng(png, "$uxRoot/$pkg/${prefix}${png.name}")
+                    sb.appendCopyPng(png, "$uxRoot/$diskPkg/${prefix}${png.name}")
                 }
             }
-            sb.append("chown system:system \"$uxRoot/$pkg\" 2>/dev/null || true\n")
-            sb.append("chmod $dirMode \"$uxRoot/$pkg\"\n")
-            sb.append("restorecon -RF \"$uxRoot/$pkg\" 2>/dev/null || restorecon -R \"$uxRoot/$pkg\" 2>/dev/null || true\n")
+            sb.appendFinalizeManagedPkgDir("$uxRoot/$diskPkg", dirMode)
 
             if (pngs.any { isModeMarkerFile(it.name, IconTargetMode.DARK) }) mDark.add(pkg)
             if (pngs.any { isModeMarkerFile(it.name, IconTargetMode.ART_PLUS) }) mArt.add(pkg)
@@ -1201,6 +1289,8 @@ object RootDeployer {
         val aliasEntries = ArrayList<Triple<String, List<String>, List<String>>>()
         for (pkg in allManaged) {
             if (!isUserIconPackage(pkg, context.packageName)) continue
+            val diskPkg = resolveUxTargetPkg(context, pkg)
+            if (!isSafeUxDirName(diskPkg)) continue
             val prefixes = PureIconScanner.getCustomIconActivityPrefixes(context, pkg)
             if (prefixes.isEmpty()) continue
             val fns = buildList {
@@ -1209,7 +1299,7 @@ object RootDeployer {
                 if (managed.monet.contains(pkg)) addAll(modeGlobList(IconTargetMode.MONET).split(' '))
             }
             if (fns.isNotEmpty()) {
-                aliasEntries.add(Triple(pkg, prefixes, fns))
+                aliasEntries.add(Triple(diskPkg, prefixes, fns))
             }
         }
         if (aliasEntries.isEmpty()) return
@@ -1394,7 +1484,10 @@ object RootDeployer {
         packages: Set<String>? = null,
     ): Result<Int> {
         val selfPkg = context.packageName
-        val filterPkgs: Set<String>? = packages?.filterTo(LinkedHashSet()) { isUserIconPackage(it, selfPkg) }
+        val filterPkgs: Set<String>? = packages?.flatMapTo(LinkedHashSet()) { p ->
+            if (!isUserIconPackage(p, selfPkg)) emptyList()
+            else listOf(p, resolveUxTargetPkg(context, p)).distinct()
+        }
         if (filterPkgs != null && filterPkgs.isEmpty()) return Result.success(0)
 
         val uxRoot = detectUxRoot()
@@ -1405,6 +1498,19 @@ object RootDeployer {
         val backupRoot = File(context.filesDir, "original_backups")
         val genRoot = File(context.filesDir, "generated_uxicons")
         val curManaged = getManagedByMode(context)
+        val curDiskDark = curManaged.dark.mapTo(HashSet()) { resolveUxTargetPkg(context, it) }
+        val curDiskArt = curManaged.artPlus.mapTo(HashSet()) { resolveUxTargetPkg(context, it) }
+        val curDiskMonet = curManaged.monet.mapTo(HashSet()) { resolveUxTargetPkg(context, it) }
+        val curDiskAll = HashSet<String>(curDiskDark.size + curDiskArt.size + curDiskMonet.size).apply {
+            addAll(curDiskDark)
+            addAll(curDiskArt)
+            addAll(curDiskMonet)
+        }
+        fun curDiskForMode(tm: IconTargetMode): Set<String> = when (tm) {
+            IconTargetMode.DARK -> curDiskDark
+            IconTargetMode.ART_PLUS -> curDiskArt
+            IconTargetMode.MONET -> curDiskMonet
+        }
         val mDark = curManaged.dark.toMutableSet()
         val mArt = curManaged.artPlus.toMutableSet()
         val mMonet = curManaged.monet.toMutableSet()
@@ -1415,12 +1521,12 @@ object RootDeployer {
         val nonOfficialToClean = LinkedHashSet<String>()
         val officialToRestore = LinkedHashSet<String>()
 
-        val rawCandidates = LinkedHashSet<String>(snap.dirUids.size + curManaged.allPackages.size + 32).apply {
+        val rawCandidates = LinkedHashSet<String>(snap.dirUids.size + curDiskAll.size + 32).apply {
             addAll(snap.dirUids.keys)
             if (mode == null) {
-                addAll(curManaged.allPackages)
+                addAll(curDiskAll)
             } else {
-                addAll(curManaged.forMode(mode))
+                addAll(curDiskForMode(mode))
             }
         }
         val candidatePkgs = if (filterPkgs != null) {
@@ -1433,7 +1539,7 @@ object RootDeployer {
         for (pkg in candidatePkgs) {
             if (!isSafeUxDirName(pkg)) continue
             if (isCosIconsSelfPackage(pkg, selfPkg)) continue
-            val isUntouchedUxDesignDir = reg.uxDesignUid != null && snap.dirUids[pkg] == reg.uxDesignUid && !curManaged.allPackages.contains(pkg)
+            val isUntouchedUxDesignDir = reg.uxDesignUid != null && snap.dirUids[pkg] == reg.uxDesignUid && !curDiskAll.contains(pkg)
             val isInstalledOfficial = reg.installedPackages.contains(pkg) &&
                 (reg.isOfficialPackage(context, pkg) || isUntouchedUxDesignDir)
             val files = snap.filesByPkg[pkg].orEmpty()
@@ -1444,12 +1550,12 @@ object RootDeployer {
                 }
                 if (mode == null) {
                     nonOfficialToClean.add(pkg)
-                } else if (curManaged.forMode(mode).contains(pkg) || files.any { isModeMarkerFile(it.fileName, mode) }) {
+                } else if (curDiskForMode(mode).contains(pkg) || files.any { isModeMarkerFile(it.fileName, mode) }) {
                     nonOfficialToClean.add(pkg)
                 }
             } else {
                 val isFirstParty = reg.isFirstPartySystemApp(context, pkg)
-                if (isFirstParty && !curManaged.allPackages.contains(pkg)) {
+                if (isFirstParty && !curDiskAll.contains(pkg)) {
                     continue
                 }
                 var knownOfficialMask = (cachedOfficialModes[pkg] ?: 0) and MODE_BITS_ALL
@@ -1463,7 +1569,7 @@ object RootDeployer {
                 val modified = targetModes.any { tm ->
                     val modeFiles = files.filter { isModeMarkerFile(it.fileName, tm) }
                     val missingOfficialMode = !isFirstParty && (knownOfficialMask and modeBitFor(tm)) != 0 && modeFiles.isEmpty()
-                    curManaged.forMode(tm).contains(pkg) ||
+                    curDiskForMode(tm).contains(pkg) ||
                         missingOfficialMode ||
                         modeFiles.any { f -> !reg.isUntouchedOfficialFile(pkg, f.fileName, f.uid, f.size) }
                 }
@@ -1563,10 +1669,17 @@ object RootDeployer {
 
             // 2. Restore modified or missing official packages
             for (pkg in officialToRestore) {
-                if (targetModes.contains(IconTargetMode.DARK)) mDark.remove(pkg)
-                if (targetModes.contains(IconTargetMode.ART_PLUS)) mArt.remove(pkg)
-                if (targetModes.contains(IconTargetMode.MONET)) mMonet.remove(pkg)
-                val stillManagedAny = mDark.contains(pkg) || mArt.contains(pkg) || mMonet.contains(pkg)
+                val associatedPkgs = if (pkg == PureIconScanner.PKG_PHONE_MANAGER_TARGET) {
+                    listOf(pkg, PureIconScanner.PKG_PHONE_MANAGER_SHELL)
+                } else {
+                    listOf(pkg)
+                }
+                for (ap in associatedPkgs) {
+                    if (targetModes.contains(IconTargetMode.DARK)) mDark.remove(ap)
+                    if (targetModes.contains(IconTargetMode.ART_PLUS)) mArt.remove(ap)
+                    if (targetModes.contains(IconTargetMode.MONET)) mMonet.remove(ap)
+                }
+                val stillManagedAny = associatedPkgs.any { it in mDark || it in mArt || it in mMonet }
 
                 val stagedPngs = File(stageRoot, pkg)
                     .listFiles()
@@ -1583,9 +1696,10 @@ object RootDeployer {
                         }
                     }
                     for (png in stagedPngs) {
-                        sb.append("cp -f '${png.absolutePath}' '$uxRoot/$pkg/${png.name}'\n")
-                        sb.append("chown $uxOwner:$uxOwner '$uxRoot/$pkg/${png.name}' 2>/dev/null || true\n")
-                        sb.append("chmod 0666 '$uxRoot/$pkg/${png.name}' 2>/dev/null || true\n")
+                        val dstPath = "$uxRoot/$pkg/${png.name}"
+                        sb.append("cp -f '${png.absolutePath}' '$dstPath'\n")
+                        sb.append("chown $uxOwner:$uxOwner '$dstPath' 2>/dev/null || true\n")
+                        sb.append("chmod 0666 '$dstPath' 2>/dev/null || true\n")
                     }
                     if (!stillManagedAny) {
                         sb.append("chown $uxOwner:$uxOwner \"$uxRoot/$pkg\" 2>/dev/null || true\n")
@@ -1625,15 +1739,23 @@ object RootDeployer {
             val res = execSu(sb.toString())
             if (res.code == 0 && res.stdout.contains("RESTORE_OK")) {
                 for (pkg in nonOfficialToClean + officialToRestore) {
-                    val generated = File(genRoot, pkg)
-                    if (mode == null) {
-                        generated.deleteRecursively()
+                    val genCandidates = if (pkg == PureIconScanner.PKG_PHONE_MANAGER_TARGET) {
+                        listOf(pkg, PureIconScanner.PKG_PHONE_MANAGER_SHELL)
                     } else {
-                        generated.listFiles()?.filter { it.isFile && matchesModeFileName(it.name, targetModeFiles) }
-                            ?.forEach { it.delete() }
-                        generated.delete() // Only removes an empty directory.
+                        listOf(pkg)
                     }
-                    if (pkg !in mDark && pkg !in mArt && pkg !in mMonet) {
+                    for (gp in genCandidates) {
+                        val generated = File(genRoot, gp)
+                        if (mode == null) {
+                            generated.deleteRecursively()
+                        } else {
+                            generated.listFiles()?.filter { it.isFile && matchesModeFileName(it.name, targetModeFiles) }
+                                ?.forEach { it.delete() }
+                            generated.delete() // Only removes an empty directory.
+                        }
+                    }
+                    val anyStillManaged = genCandidates.any { it in mDark || it in mArt || it in mMonet }
+                    if (!anyStillManaged) {
                         File(backupRoot, pkg).deleteRecursively()
                     }
                 }
@@ -1769,8 +1891,9 @@ object RootDeployer {
             if (missingFromGen.isNotEmpty()) {
                 val pullSb = StringBuilder()
                 for (pkg in missingFromGen) {
+                    val diskPkg = resolveUxTargetPkg(context, pkg)
                     val dst = File(stageFallbackDir, pkg).apply { mkdirs() }
-                    pullSb.append("if [ -d \"$uxRoot/$pkg\" ]; then cp -f \"$uxRoot/$pkg\"/*.png \"${dst.absolutePath}/\" 2>/dev/null || true; fi\n")
+                    pullSb.append("if [ -d \"$uxRoot/$diskPkg\" ]; then cp -f \"$uxRoot/$diskPkg\"/*.png \"${dst.absolutePath}/\" 2>/dev/null || true; fi\n")
                 }
                 pullSb.append("chmod -R 0777 \"${stageFallbackDir.absolutePath}\" 2>/dev/null || true\n")
                 execSu(pullSb.toString())
@@ -1806,13 +1929,58 @@ object RootDeployer {
         val dirMode = "0777"
         val fileMode = "0666"
 
+        val pm = context.packageManager
+        // Deduplicate source directories mapping to the same disk uxicons target package (e.g.
+        // com.oplus.phonemanagerlite -> com.coloros.phonemanager) with an explicit, deterministic
+        // priority rule independent of input order:
+        //   1. UI canonical launcher package (normalizeUiLauncherPackage(pm, diskPkg), e.g. shell pkg)
+        //   2. Exact disk target package (diskPkg)
+        //   3. Lexicographical package name
+        val groupedByDiskPkg = LinkedHashMap<String, MutableList<File>>()
+        for (pdir in pkgDirs) {
+            val diskPkg = resolveUxTargetPkg(context, pdir.name)
+            if (!isSafeUxDirName(diskPkg)) continue
+            groupedByDiskPkg.getOrPut(diskPkg) { ArrayList(2) }.add(pdir)
+        }
+        val resolvedFilesByDiskPkg = LinkedHashMap<String, LinkedHashMap<String, File>>(groupedByDiskPkg.size)
+        for ((diskPkg, candidates) in groupedByDiskPkg.entries.sortedBy { it.key }) {
+            val uiCanonical = PureIconScanner.normalizeUiLauncherPackage(pm, diskPkg)
+            val orderedDirs = candidates.sortedWith(
+                compareBy<File> { dir ->
+                    when (dir.name) {
+                        uiCanonical -> if (uiCanonical != diskPkg) 0 else 1
+                        diskPkg -> 1
+                        else -> 2
+                    }
+                }.thenBy { it.name },
+            )
+            val fileMap = LinkedHashMap<String, File>()
+            for (pdir in orderedDirs) {
+                val pkg = pdir.name
+                val pngFiles = pdir.listFiles()?.filter { it.isFile && it.extension == "png" }?.sortedBy { it.name }.orEmpty()
+                val actPrefixes = PureIconScanner.getCustomIconActivityPrefixes(context, pkg)
+                for (png in pngFiles) {
+                    fileMap.putIfAbsent(png.name, png)
+                    if (allowedUxPngNames.contains(png.name)) {
+                        for (prefix in actPrefixes) {
+                            fileMap.putIfAbsent("$prefix${png.name}", png)
+                        }
+                    }
+                }
+            }
+            if (fileMap.isNotEmpty()) {
+                resolvedFilesByDiskPkg[diskPkg] = fileMap
+            }
+        }
+        require(resolvedFilesByDiskPkg.isNotEmpty()) { "暂无有效的图标文件可打包" }
+
         var darkCount = 0
         var artCount = 0
         var monetCount = 0
-        for (pdir in pkgDirs) {
-            if (File(pdir, "rec_night.png").isFile || File(pdir, "nsd.png").isFile) darkCount++
-            if (File(pdir, "recfg.png").isFile || File(pdir, "recbg.png").isFile) artCount++
-            if (File(pdir, "monochrome.png").isFile) monetCount++
+        for (fileMap in resolvedFilesByDiskPkg.values) {
+            if (fileMap.containsKey("rec_night.png") || fileMap.containsKey("nsd.png")) darkCount++
+            if (fileMap.containsKey("recfg.png") || fileMap.containsKey("recbg.png")) artCount++
+            if (fileMap.containsKey("monochrome.png")) monetCount++
         }
 
         val moduleProp = """
@@ -1839,7 +2007,7 @@ object RootDeployer {
 
         val customizeSh = """
             #!/system/bin/sh
-            ui_print "- Installing ColorOS图标工坊 (${pkgDirs.size} apps)..."
+            ui_print "- Installing ColorOS图标工坊 (${resolvedFilesByDiskPkg.size} apps)..."
             if [ -d /data/oplus/uxicons ]; then UX_ROOT="/data/oplus/uxicons"; else UX_ROOT="/data/oppo/uxicons"; mkdir -p "${'$'}UX_ROOT"; fi
             mkdir -p "${'$'}MODPATH/backup"
             : > "${'$'}MODPATH/installed_pkgs.list"
@@ -1932,31 +2100,27 @@ object RootDeployer {
             putText("service.sh", serviceSh)
             putText("uninstall.sh", uninstallSh)
 
-            for (pdir in pkgDirs) {
-                val pkg = pdir.name
-                val pngFiles = pdir.listFiles()?.filter { it.extension == "png" }?.sortedBy { it.name }.orEmpty()
-                val writtenEntryNames = HashSet<String>(pngFiles.size * 2)
-                val actPrefixes = PureIconScanner.getCustomIconActivityPrefixes(context, pkg)
-                for (png in pngFiles) {
-                    if (writtenEntryNames.add(png.name)) {
-                        zos.putNextEntry(ZipEntry("uxicons/$pkg/${png.name}"))
-                        png.inputStream().use { it.copyTo(zos) }
+            val writtenZipPaths = HashSet<String>()
+            for ((diskPkg, fileMap) in resolvedFilesByDiskPkg) {
+                for ((entryFileName, srcPng) in fileMap) {
+                    val zipPath = "uxicons/$diskPkg/$entryFileName"
+                    if (writtenZipPaths.add(zipPath)) {
+                        zos.putNextEntry(ZipEntry(zipPath))
+                        srcPng.inputStream().use { it.copyTo(zos) }
                         zos.closeEntry()
-                    }
-                    if (allowedUxPngNames.contains(png.name)) {
-                        for (prefix in actPrefixes) {
-                            val aliasedName = "$prefix${png.name}"
-                            if (writtenEntryNames.add(aliasedName)) {
-                                zos.putNextEntry(ZipEntry("uxicons/$pkg/$aliasedName"))
-                                png.inputStream().use { it.copyTo(zos) }
-                                zos.closeEntry()
-                            }
-                        }
                     }
                 }
             }
         }
 
+        val overrideDl = testDownloadsDirOverride
+        if (overrideDl != null) {
+            overrideDl.mkdirs()
+            val dst = File(overrideDl, fileName)
+            tmpZip.copyTo(dst, overwrite = true)
+            tmpZip.delete()
+            return dst.absolutePath
+        }
         val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         val displayPath = "${dlDir.absolutePath}/$fileName"
         saveZipFileToDownloads(context, tmpZip, fileName, displayPath)
@@ -1971,8 +2135,9 @@ object RootDeployer {
         displayPath: String,
         allowSuFallback: Boolean = true,
     ) {
+        val resolver = context.contentResolver
+        var insertedUri: Uri? = null
         val savedViaMediaStore = runCatching {
-            val resolver = context.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                 put(MediaStore.Downloads.MIME_TYPE, "application/zip")
@@ -1981,6 +2146,7 @@ object RootDeployer {
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("MediaStore insert returned null")
+            insertedUri = uri
             resolver.openOutputStream(uri)?.use { out ->
                 srcZip.inputStream().use { it.copyTo(out) }
             } ?: throw IllegalStateException("MediaStore outputStream null")
@@ -1988,6 +2154,8 @@ object RootDeployer {
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
             true
+        }.onFailure {
+            insertedUri?.let { uri -> runCatching { resolver.delete(uri, null, null) } }
         }.getOrDefault(false)
 
         if (!savedViaMediaStore && allowSuFallback) {
@@ -2129,8 +2297,11 @@ object RootDeployer {
                                     pkgs.add(pkg)
                                 }
                             } else if (segs.size >= 2) {
+                                val pngName = segs.last()
                                 val pkg = segs[segs.size - 2]
-                                if (pkg.contains('.') && pkg != "uxicons" && isUserIconPackage(pkg, selfPkg)) {
+                                if (matchesModeFileName(pngName, allowedUxPngNames) && pkg.contains('.') &&
+                                    pkg != "uxicons" && isUserIconPackage(pkg, selfPkg)
+                                ) {
                                     hasRootEntries = true
                                     pkgs.add(pkg)
                                 }
@@ -2171,7 +2342,7 @@ object RootDeployer {
                   for d in "$uxRoot"/*; do
                     [ -d "${'$'}d" ] || continue
                     pkg=${'$'}(basename "${'$'}d")
-                    if [ "${'$'}pkg" = "$selfPkg" ] || [ "${'$'}pkg" = "$LEGACY_SELF_PKG" ]; then continue; fi
+                    if [ "${'$'}pkg" = "$selfPkg" ]; then continue; fi
                     if ls "${'$'}d"/*.png >/dev/null 2>&1; then
                       mkdir -p "${stageDir.absolutePath}/${'$'}pkg"
                       cp -f "${'$'}d"/*.png "${stageDir.absolutePath}/${'$'}pkg/" 2>/dev/null || true
@@ -2282,7 +2453,7 @@ object RootDeployer {
     }
 
     @Synchronized
-    private fun restoreUxIconsFromZipStream(
+    internal fun restoreUxIconsFromZipStream(
         context: Context,
         inputStream: InputStream,
     ): Int {
@@ -2354,46 +2525,43 @@ object RootDeployer {
             sb.append("set -e\n")
             sb.append("mkdir -p \"$uxRoot\"\n")
 
+            val pm = context.packageManager
+            val restoredUiPkgs = LinkedHashSet<String>()
+            val emittedBackupDiskPkgs = HashSet<String>()
             for (pdir in pkgDirs) {
-                val pkg = pdir.name
+                val rawPkg = pdir.name
+                if (!isUserIconPackage(rawPkg, selfPkg)) continue
+                val uiPkg = PureIconScanner.normalizeUiLauncherPackage(pm, rawPkg)
+                val diskPkg = resolveUxTargetPkg(context, uiPkg)
+                if (!isSafeUxDirName(diskPkg)) continue
                 val pngs = pdir.listFiles()?.filter { it.extension == "png" }.orEmpty()
                 if (pngs.isEmpty()) continue
+                restoredUiPkgs.add(uiPkg)
 
-                val pkgBackupDir = File(backupRoot, pkg)
-                val markerFile = File(pkgBackupDir, ".backed_up")
-                if (!markerFile.exists()) {
-                    pkgBackupDir.mkdirs()
-                    sb.append("if [ -d \"$uxRoot/$pkg\" ]; then\n")
-                    sb.append("for original in \"$uxRoot/$pkg\"/*.png; do [ -f \"\$original\" ] || continue; cp -f \"\$original\" \"${pkgBackupDir.absolutePath}/\" || exit 1; done\n")
-                    sb.append("else\n")
-                    sb.append("  touch \"${pkgBackupDir.absolutePath}/.was_absent\"\n")
-                    sb.append("fi\n")
-                    sb.append("touch \"${markerFile.absolutePath}\"\n")
-                }
+                sb.appendFirstTimeOriginalBackupIfNeeded(uxRoot, diskPkg, backupRoot, emittedBackupDiskPkgs)
 
-                sb.append("mkdir -p \"$uxRoot/$pkg\"\n")
-                val actPrefixes = PureIconScanner.getCustomIconActivityPrefixes(context, pkg)
+                sb.append("mkdir -p \"$uxRoot/$diskPkg\"\n")
+                val actPrefixes = PureIconScanner.getCustomIconActivityPrefixes(context, uiPkg)
                 val presentNames = pngs.mapTo(HashSet()) { it.name }
                 for (png in pngs) {
-                    sb.appendManagedPng(png, "$uxRoot/$pkg/${png.name}")
+                    sb.appendCopyPng(png, "$uxRoot/$diskPkg/${png.name}")
                     if (allowedNames.contains(png.name)) {
                         for (prefix in actPrefixes) {
                             val aliased = "$prefix${png.name}"
                             if (!presentNames.contains(aliased)) {
-                                sb.appendManagedPng(png, "$uxRoot/$pkg/$aliased")
+                                sb.appendCopyPng(png, "$uxRoot/$diskPkg/$aliased")
                             }
                         }
                     }
                 }
-                sb.append("chown system:system \"$uxRoot/$pkg\" 2>/dev/null || true\n")
-                sb.append("chmod $dirMode \"$uxRoot/$pkg\"\n")
-                sb.append("restorecon -RF \"$uxRoot/$pkg\" 2>/dev/null || restorecon -R \"$uxRoot/$pkg\" 2>/dev/null || true\n")
+                sb.appendFinalizeManagedPkgDir("$uxRoot/$diskPkg", dirMode)
 
                 val names = pngs.mapTo(HashSet()) { it.name }
-                if (names.any { it == "rec_night.png" || it.endsWith("_rec_night.png") || it == "nsd.png" || it.endsWith("_nsd.png") }) mDark.add(pkg)
-                if (names.any { it == "recfg.png" || it.endsWith("_recfg.png") }) mArt.add(pkg)
-                if (names.any { it == "monochrome.png" || it.endsWith("_monochrome.png") }) mMonet.add(pkg)
+                if (names.any { isModeMarkerFile(it, IconTargetMode.DARK) }) mDark.add(uiPkg)
+                if (names.any { isModeMarkerFile(it, IconTargetMode.ART_PLUS) }) mArt.add(uiPkg)
+                if (names.any { isModeMarkerFile(it, IconTargetMode.MONET) }) mMonet.add(uiPkg)
             }
+            require(restoredUiPkgs.isNotEmpty()) { "压缩包内未找到有效的 ColorOS 图标文件" }
 
             sb.appendLauncherIconCacheReset()
             sb.append("echo FOLDER_RESTORE_OK\n")
@@ -2404,7 +2572,7 @@ object RootDeployer {
             }
             saveManagedByMode(context, ManagedByMode(mDark, mArt, mMonet))
             ensureSelfUxIcons(context)
-            return pkgDirs.size
+            return restoredUiPkgs.size
         } finally {
             stageDir.deleteRecursively()
             normalImportStage.deleteRecursively()

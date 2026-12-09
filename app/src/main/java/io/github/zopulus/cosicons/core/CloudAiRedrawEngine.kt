@@ -32,12 +32,14 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.net.SocketException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
@@ -49,8 +51,10 @@ import kotlin.math.sqrt
 internal suspend fun <T> Call.readCancellable(read: (Response) -> T): T =
     suspendCancellableCoroutine { continuation ->
         continuation.invokeOnCancellation { cancel() }
+        if (!continuation.isActive) return@suspendCancellableCoroutine
+        val outcome = runCatching { execute().use(read) }
         if (continuation.isActive) {
-            continuation.resumeWith(runCatching { execute().use(read) })
+            continuation.resumeWith(outcome)
         }
     }
 
@@ -142,8 +146,29 @@ data class CloudChatAttachment(
     val isImage: Boolean,
     val previewBitmap: Bitmap? = null,
     val base64Data: String = "",
+    val payloadFile: File? = null,
     val textContent: String? = null,
-)
+) {
+    fun hasBinaryPayload(): Boolean =
+        base64Data.isNotEmpty() || (payloadFile != null && payloadFile.isFile && payloadFile.length() > 0L)
+
+    fun resolveRawBytes(): ByteArray? {
+        if (base64Data.isNotEmpty()) {
+            return runCatching { Base64.decode(base64Data, Base64.DEFAULT) }.getOrNull()
+        }
+        val f = payloadFile
+        if (f != null && f.isFile && f.length() in 1L..(16L * 1024L * 1024L)) {
+            return runCatching { f.readBytes() }.getOrNull()
+        }
+        return null
+    }
+
+    fun resolveBase64Data(): String {
+        if (base64Data.isNotEmpty()) return base64Data
+        val bytes = resolveRawBytes() ?: return ""
+        return if (bytes.isNotEmpty()) Base64.encodeToString(bytes, Base64.NO_WRAP) else ""
+    }
+}
 
 data class AiHistoryTurn(
     val isUser: Boolean,
@@ -193,11 +218,161 @@ data class CloudRedrawResult(
 
 object CloudAiRedrawEngine {
 
+    private const val MAX_HISTORY_BINARY_ATTACHMENT_TURNS = 3
+
+    @Volatile
+    internal var testForceRestageFailure: Boolean = false
+
+    @Volatile
+    internal var testLastRestageThreadName: String? = null
+
+    private fun sweepExpiredAttachmentStaging(dir: File) {
+        runCatching {
+            val cutoff = System.currentTimeMillis() - 24L * 3600L * 1000L
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && f.lastModified() < cutoff) {
+                    runCatching { f.delete() }
+                }
+            }
+        }
+    }
+
+    private fun writeStagedAttachmentPayload(context: Context, id: Long, bytes: ByteArray): File? {
+        if (bytes.isEmpty()) return null
+        return runCatching {
+            val dir = File(context.applicationContext.filesDir, "ai_att_staging").apply { mkdirs() }
+            sweepExpiredAttachmentStaging(dir)
+            val out = File(dir, "att_${id}.bin")
+            out.outputStream().use { it.write(bytes) }
+            out.takeIf { it.isFile && it.length() > 0L }
+        }.getOrNull()
+    }
+
+    private fun copyAttachmentPayloadToStagingOrThrow(
+        stagingDir: File,
+        att: CloudChatAttachment,
+        newId: Long,
+    ): File {
+        if (testForceRestageFailure) {
+            throw IOException("Injected attachment restage IO failure")
+        }
+        val out = File(stagingDir, "att_${newId}.bin")
+        val tmp = File(stagingDir, "att_${newId}_${System.nanoTime()}.bin.tmp")
+        try {
+            val srcFile = att.payloadFile?.takeIf { it.isFile && it.length() > 0L }
+            if (srcFile != null) {
+                srcFile.inputStream().use { input ->
+                    tmp.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            } else if (att.base64Data.isNotEmpty()) {
+                val decoded = try {
+                    Base64.decode(att.base64Data, Base64.DEFAULT)
+                } catch (e: IllegalArgumentException) {
+                    throw IOException("附件编码数据损坏: ${att.name}", e)
+                }
+                if (decoded.isEmpty()) {
+                    throw IOException("附件内容为空: ${att.name}")
+                }
+                tmp.outputStream().use { output ->
+                    output.write(decoded)
+                }
+            } else {
+                throw IOException("原附件文件不存在或不可读: ${att.name}")
+            }
+            if (!tmp.isFile || tmp.length() <= 0L) {
+                throw IOException("暂存附件写入不完整: ${att.name}")
+            }
+            if (out.exists() && !out.delete()) {
+                throw IOException("无法覆盖旧暂存附件: ${out.name}")
+            }
+            if (!tmp.renameTo(out)) {
+                tmp.copyTo(out, overwrite = true)
+                tmp.delete()
+            }
+            if (!out.isFile || out.length() <= 0L) {
+                throw IOException("暂存附件落盘校验失败: ${att.name}")
+            }
+            return out
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            runCatching { out.delete() }
+            if (t is IOException) throw t
+            throw IOException("复制附件失败: ${att.name}", t)
+        }
+    }
+
+    internal fun restageAttachmentsForPending(
+        context: Context,
+        attachments: List<CloudChatAttachment>,
+        nextIdProvider: () -> Long,
+    ): List<CloudChatAttachment> {
+        testLastRestageThreadName = Thread.currentThread().name
+        if (attachments.isEmpty()) return emptyList()
+        val stagingDir = File(context.applicationContext.filesDir, "ai_att_staging")
+        if (!stagingDir.exists() && !stagingDir.mkdirs() && !stagingDir.isDirectory) {
+            throw IOException("无法创建附件暂存目录")
+        }
+        sweepExpiredAttachmentStaging(stagingDir)
+
+        val createdFiles = ArrayList<File>(attachments.size)
+        val copiedThumbs = ArrayList<Bitmap>(attachments.size)
+        try {
+            return attachments.map { att ->
+                val newId = nextIdProvider()
+                val copiedThumb = att.previewBitmap?.let { bmp ->
+                    if (!bmp.isRecycled) {
+                        runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()?.also {
+                            copiedThumbs.add(it)
+                        }
+                    } else {
+                        null
+                    }
+                }
+                if (att.hasBinaryPayload()) {
+                    val staged = copyAttachmentPayloadToStagingOrThrow(stagingDir, att, newId)
+                    createdFiles.add(staged)
+                    att.copy(
+                        id = newId,
+                        previewBitmap = copiedThumb,
+                        base64Data = "",
+                        payloadFile = staged,
+                    )
+                } else {
+                    if (testForceRestageFailure) {
+                        throw IOException("Injected attachment restage IO failure")
+                    }
+                    att.copy(
+                        id = newId,
+                        previewBitmap = copiedThumb,
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            for (f in createdFiles) {
+                runCatching { f.delete() }
+            }
+            for (bmp in copiedThumbs) {
+                if (!bmp.isRecycled) runCatching { bmp.recycle() }
+            }
+            throw t
+        }
+    }
+
+    private fun recentBinaryAttachmentTurnIndices(history: List<AiHistoryTurn>): Set<Int> {
+        val out = HashSet<Int>(MAX_HISTORY_BINARY_ATTACHMENT_TURNS)
+        for (idx in history.indices.reversed()) {
+            val t = history[idx]
+            if (t.isUser && t.attachments.any { it.hasBinaryPayload() }) {
+                out.add(idx)
+                if (out.size >= MAX_HISTORY_BINARY_ATTACHMENT_TURNS) break
+            }
+        }
+        return out
+    }
+
     private const val PROMPT_ENTRIES_FILE = "prompt_entries_v15.json"
-    private const val LEGACY_PROMPT_ENTRIES_FILE = "prompt_entries_v14.json"
-    private const val PROMPT_DARK_FILE = "PROMPT_DARK_V13.md"
-    private const val PROMPT_ART_PLUS_FILE = "PROMPT_ART_PLUS_V13.md"
-    private const val PROMPT_MONET_FILE = "PROMPT_MONET_V13.md"
 
     private const val GLOBAL_OFFICIAL_AND_KEYLINE_SPEC = """## 全局规则 A：官方原版第一优先与缺省创作回退准则（Official First & Brand-Faithful Fallback）
 - **官方原版第一优先铁律（最高造型准则）**：
@@ -283,9 +458,11 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
    - `240×240` 非出血标志须严守内切圆安全顶棚（所有可见像素距中心 `(119.5, 119.5)` 半径 `d <= 108px`，留足 `>= 12px` 环形安全余量；安全半径是上限而非放大撑满的目标），穿框出血部件顺原斜率直通外边界。
    - 默认保持原图前景的原始纵横比与相对位置关系（去除底部促销横幅后的归位除外，不盲目机械几何重居中破坏视觉重心），且 `1×1 / 2×1 / 1×2 / 2×2` 四规格必须共用同一套结构拆解、孔洞语义与层-Alpha 映射。"""
 
-    val DEFAULT_DARK_PROMPT_MD: String = "$DARK_DESIGN_SPEC_ONLY\n\n$GLOBAL_OFFICIAL_AND_KEYLINE_SPEC"
-    val DEFAULT_ART_PLUS_PROMPT_MD: String = "$ART_PLUS_DESIGN_SPEC_ONLY\n\n$GLOBAL_OFFICIAL_AND_KEYLINE_SPEC"
-    val DEFAULT_MONET_PROMPT_MD: String = "$MONET_DESIGN_SPEC_ONLY\n\n$GLOBAL_OFFICIAL_AND_KEYLINE_SPEC"
+    private fun defaultStylePrompt(mode: IconTargetMode): String = when (mode) {
+        IconTargetMode.DARK -> "$DARK_DESIGN_SPEC_ONLY\n\n$GLOBAL_OFFICIAL_AND_KEYLINE_SPEC"
+        IconTargetMode.ART_PLUS -> "$ART_PLUS_DESIGN_SPEC_ONLY\n\n$GLOBAL_OFFICIAL_AND_KEYLINE_SPEC"
+        IconTargetMode.MONET -> "$MONET_DESIGN_SPEC_ONLY\n\n$GLOBAL_OFFICIAL_AND_KEYLINE_SPEC"
+    }
 
     private val DEFAULT_PROMPT_ENTRIES: List<CloudPromptEntry> = listOf(
         // 1. 暗色图标组
@@ -437,119 +614,72 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
             entry.showAsQuickChip != def.showAsQuickChip
     }
 
+    private val promptLock = Any()
     @Volatile
     private var cachedPromptEntries: List<CloudPromptEntry>? = null
 
     fun loadPromptEntries(context: Context): List<CloudPromptEntry> {
         cachedPromptEntries?.let { return it }
-        val defaults = DEFAULT_PROMPT_ENTRIES
-        val f = File(context.filesDir, PROMPT_ENTRIES_FILE)
-        val legacyF = File(context.filesDir, LEGACY_PROMPT_ENTRIES_FILE)
-        if (!f.isFile && legacyF.isFile) {
-            // Migrate user-created custom prompt entries & built-in toggle switches from v14 while refreshing v15 built-in texts
-            val migrated = runCatching {
-                val arr = JSONArray(legacyF.readText(Charsets.UTF_8))
-                val toggleOverrides = HashMap<String, Pair<Boolean, Boolean>>()
+        synchronized(promptLock) {
+            cachedPromptEntries?.let { return it }
+            val defaults = DEFAULT_PROMPT_ENTRIES
+            val f = File(context.filesDir, PROMPT_ENTRIES_FILE)
+            if (!f.isFile) {
+                cachedPromptEntries = defaults
+                return defaults
+            }
+            return runCatching {
+                val arr = JSONArray(f.readText(Charsets.UTF_8))
+                val savedById = LinkedHashMap<String, CloudPromptEntry>()
                 val customList = ArrayList<CloudPromptEntry>()
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val id = obj.optCleanString("id").trim()
                     if (id.isEmpty()) continue
+                    val scopeName = obj.optCleanString("scope", PromptScope.GLOBAL.name)
+                    val scope = runCatching { PromptScope.valueOf(scopeName) }.getOrDefault(PromptScope.GLOBAL)
                     val builtInDef = DEFAULT_PROMPT_BY_ID[id]
+                    val rawAlwaysActive = obj.optBoolean("alwaysActive", builtInDef?.alwaysActive ?: false)
+                    val rawShowQuick = obj.optBoolean("showAsQuickChip", builtInDef?.showAsQuickChip ?: false)
+                    val entry = CloudPromptEntry(
+                        id = id,
+                        scope = builtInDef?.scope ?: scope,
+                        title = obj.optCleanString("title", builtInDef?.title.orEmpty()).trim().ifEmpty { builtInDef?.title ?: "自定义提示词" },
+                        content = obj.optCleanString("content", builtInDef?.content.orEmpty()).trim(),
+                        isBuiltIn = builtInDef != null,
+                        alwaysActive = rawAlwaysActive,
+                        showAsQuickChip = if (rawAlwaysActive) false else rawShowQuick,
+                    )
                     if (builtInDef != null) {
-                        val rawAlways = obj.optBoolean("alwaysActive", builtInDef.alwaysActive)
-                        val rawQuick = if (rawAlways) false else obj.optBoolean("showAsQuickChip", builtInDef.showAsQuickChip)
-                        toggleOverrides[id] = rawAlways to rawQuick
-                    } else {
-                        val scopeName = obj.optCleanString("scope", PromptScope.GLOBAL.name)
-                        val scope = runCatching { PromptScope.valueOf(scopeName) }.getOrDefault(PromptScope.GLOBAL)
-                        val rawAlways = obj.optBoolean("alwaysActive", false)
-                        val rawQuick = if (rawAlways) false else obj.optBoolean("showAsQuickChip", false)
-                        val content = obj.optCleanString("content").trim()
-                        if (content.isNotEmpty()) {
-                            customList.add(
-                                CloudPromptEntry(
-                                    id = id,
-                                    scope = scope,
-                                    title = obj.optCleanString("title", "自定义提示词").trim().ifEmpty { "自定义提示词" },
-                                    content = content,
-                                    isBuiltIn = false,
-                                    alwaysActive = rawAlways,
-                                    showAsQuickChip = rawQuick,
-                                ),
-                            )
-                        }
+                        savedById[id] = entry
+                    } else if (entry.content.isNotEmpty()) {
+                        customList.add(entry)
                     }
                 }
-                val out = ArrayList<CloudPromptEntry>(defaults.size + customList.size)
+                val merged = ArrayList<CloudPromptEntry>(defaults.size + customList.size)
                 for (sc in PromptScope.entries) {
                     defaults.filter { it.scope == sc }.forEach { def ->
-                        val ov = toggleOverrides[def.id]
-                        out.add(if (ov != null) def.copy(alwaysActive = ov.first, showAsQuickChip = ov.second) else def)
+                        merged.add(savedById[def.id] ?: def)
                     }
-                    customList.filter { it.scope == sc }.forEach { out.add(it) }
+                    customList.filter { it.scope == sc }.forEach { custom ->
+                        merged.add(custom)
+                    }
                 }
-                out
-            }.getOrNull()
-            legacyF.delete()
-            if (migrated != null) {
-                persistPromptEntries(context, migrated)
-                return migrated
+                merged.also { cachedPromptEntries = it }
+            }.getOrElse {
+                cachedPromptEntries = defaults
+                defaults
             }
-        }
-        if (!f.isFile) {
-            cachedPromptEntries = defaults
-            return defaults
-        }
-        return runCatching {
-            val arr = JSONArray(f.readText(Charsets.UTF_8))
-            val savedById = LinkedHashMap<String, CloudPromptEntry>()
-            val customList = ArrayList<CloudPromptEntry>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optCleanString("id").trim()
-                if (id.isEmpty()) continue
-                val scopeName = obj.optCleanString("scope", PromptScope.GLOBAL.name)
-                val scope = runCatching { PromptScope.valueOf(scopeName) }.getOrDefault(PromptScope.GLOBAL)
-                val builtInDef = DEFAULT_PROMPT_BY_ID[id]
-                val rawAlwaysActive = obj.optBoolean("alwaysActive", builtInDef?.alwaysActive ?: false)
-                val rawShowQuick = obj.optBoolean("showAsQuickChip", builtInDef?.showAsQuickChip ?: false)
-                val entry = CloudPromptEntry(
-                    id = id,
-                    scope = builtInDef?.scope ?: scope,
-                    title = obj.optCleanString("title", builtInDef?.title.orEmpty()).trim().ifEmpty { builtInDef?.title ?: "自定义提示词" },
-                    content = obj.optCleanString("content", builtInDef?.content.orEmpty()).trim(),
-                    isBuiltIn = builtInDef != null,
-                    alwaysActive = rawAlwaysActive,
-                    showAsQuickChip = if (rawAlwaysActive) false else rawShowQuick,
-                )
-                if (builtInDef != null) {
-                    savedById[id] = entry
-                } else if (entry.content.isNotEmpty()) {
-                    customList.add(entry)
-                }
-            }
-            val merged = ArrayList<CloudPromptEntry>(defaults.size + customList.size)
-            for (sc in PromptScope.entries) {
-                defaults.filter { it.scope == sc }.forEach { def ->
-                    merged.add(savedById[def.id] ?: def)
-                }
-                customList.filter { it.scope == sc }.forEach { custom ->
-                    merged.add(custom)
-                }
-            }
-            merged.also { cachedPromptEntries = it }
-        }.getOrElse {
-            cachedPromptEntries = defaults
-            defaults
         }
     }
 
-    private fun persistPromptEntries(context: Context, entries: List<CloudPromptEntry>) {
+    private fun persistPromptEntriesLocked(context: Context, entries: List<CloudPromptEntry>) {
         cachedPromptEntries = entries
         val hasDiff = entries.size != DEFAULT_PROMPT_ENTRIES.size || hasAnyPromptCustomization(entries)
         val f = File(context.filesDir, PROMPT_ENTRIES_FILE)
+        val tmp = File(context.filesDir, "$PROMPT_ENTRIES_FILE.tmp")
         if (!hasDiff) {
+            tmp.delete()
             f.delete()
             return
         }
@@ -567,10 +697,17 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                 },
             )
         }
-        f.writeText(arr.toString(2), Charsets.UTF_8)
+        try {
+            tmp.writeText(arr.toString(2), Charsets.UTF_8)
+            if (!tmp.renameTo(f)) {
+                tmp.copyTo(f, overwrite = true)
+            }
+        } finally {
+            tmp.delete()
+        }
     }
 
-    fun upsertPromptEntry(context: Context, entry: CloudPromptEntry): List<CloudPromptEntry> {
+    fun upsertPromptEntry(context: Context, entry: CloudPromptEntry): List<CloudPromptEntry> = synchronized(promptLock) {
         val normalized = if (entry.alwaysActive && entry.showAsQuickChip) {
             entry.copy(showAsQuickChip = false)
         } else {
@@ -589,32 +726,23 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
             }
         }
         val snapshot = current.toList()
-        persistPromptEntries(context, snapshot)
-        return snapshot
+        persistPromptEntriesLocked(context, snapshot)
+        snapshot
     }
 
-    fun deleteCustomPromptEntry(context: Context, entryId: String): List<CloudPromptEntry> {
+    fun deleteCustomPromptEntry(context: Context, entryId: String): List<CloudPromptEntry> = synchronized(promptLock) {
         val updated = loadPromptEntries(context).filterNot { !it.isBuiltIn && it.id == entryId }
-        persistPromptEntries(context, updated)
-        return updated
+        persistPromptEntriesLocked(context, updated)
+        updated
     }
 
-    fun resetBuiltInPromptEntry(context: Context, entryId: String): List<CloudPromptEntry> {
-        val def = DEFAULT_PROMPT_BY_ID[entryId] ?: return loadPromptEntries(context)
-        return upsertPromptEntry(context, def)
+    fun resetBuiltInPromptEntry(context: Context, entryId: String): List<CloudPromptEntry> = synchronized(promptLock) {
+        val def = DEFAULT_PROMPT_BY_ID[entryId] ?: return@synchronized loadPromptEntries(context)
+        upsertPromptEntry(context, def)
     }
 
     fun hasAnyPromptCustomization(entries: List<CloudPromptEntry>): Boolean =
         entries.any { !it.isBuiltIn || isBuiltInPromptModified(it) }
-
-    fun hasAnyPromptCustomization(context: Context): Boolean =
-        hasAnyPromptCustomization(loadPromptEntries(context))
-
-    fun defaultStylePrompt(mode: IconTargetMode): String = when (mode) {
-        IconTargetMode.DARK -> DEFAULT_DARK_PROMPT_MD
-        IconTargetMode.ART_PLUS -> DEFAULT_ART_PLUS_PROMPT_MD
-        IconTargetMode.MONET -> DEFAULT_MONET_PROMPT_MD
-    }
 
     fun loadStylePromptMarkdown(context: Context, mode: IconTargetMode): String {
         val targetScope = PromptScope.fromMode(mode)
@@ -629,26 +757,11 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         return combined.ifBlank { defaultStylePrompt(mode) }
     }
 
-    private val LEGACY_PROMPT_FILES = arrayOf(
-        PROMPT_ENTRIES_FILE,
-        PROMPT_DARK_FILE,
-        PROMPT_ART_PLUS_FILE,
-        PROMPT_MONET_FILE,
-        "REDRAW_SKILL_V5.md",
-        "REDRAW_SKILL_V6.md",
-        "REDRAW_SKILL_V7.md",
-        "PROMPT_DARK_V9.md", "PROMPT_ART_PLUS_V9.md", "PROMPT_MONET_V9.md",
-        "PROMPT_DARK_V10.md", "PROMPT_ART_PLUS_V10.md", "PROMPT_MONET_V10.md",
-        "PROMPT_DARK_V11.md", "PROMPT_ART_PLUS_V11.md", "PROMPT_MONET_V11.md",
-        "PROMPT_DARK_V12.md", "PROMPT_ART_PLUS_V12.md", "PROMPT_MONET_V12.md",
-    )
-
-    fun resetAllStylePrompts(context: Context): List<CloudPromptEntry> {
+    fun resetAllStylePrompts(context: Context): List<CloudPromptEntry> = synchronized(promptLock) {
         cachedPromptEntries = DEFAULT_PROMPT_ENTRIES
-        for (name in LEGACY_PROMPT_FILES) {
-            File(context.filesDir, name).delete()
-        }
-        return DEFAULT_PROMPT_ENTRIES
+        File(context.filesDir, PROMPT_ENTRIES_FILE).delete()
+        File(context.filesDir, "$PROMPT_ENTRIES_FILE.tmp").delete()
+        DEFAULT_PROMPT_ENTRIES
     }
 
     private fun JSONObject.optCleanString(key: String, fallback: String = ""): String =
@@ -677,6 +790,14 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    internal fun newDownloadClient(): OkHttpClient = httpClient.newBuilder()
+        .pingInterval(0, TimeUnit.MILLISECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
     private val GROUP_BG_REGEX = Regex("""<g\b[^>]*\bid\s*=\s*["']bg["']""", RegexOption.IGNORE_CASE)
@@ -723,11 +844,12 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
             msg.contains("broken pipe")
     }
 
-    private suspend fun executeHttpString(request: Request): Pair<Int, String> {
+    private suspend fun <R> executeHttpWithRetry(
+        request: Request,
+        consume: (Response) -> R,
+    ): R {
         try {
-            return httpClient.newCall(request).readCancellable { resp ->
-                resp.code to resp.body?.string().orEmpty()
-            }
+            return httpClient.newCall(request).readCancellable(consume)
         } catch (firstErr: IOException) {
             if (!isTransientAbortError(firstErr)) throw firstErr
             val delays = longArrayOf(700L, 1500L)
@@ -736,9 +858,7 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                 delay(waitMs)
                 try {
                     val freshReq = request.newBuilder().header("Connection", "close").build()
-                    return http1FallbackClient.newCall(freshReq).readCancellable { resp ->
-                        resp.code to resp.body?.string().orEmpty()
-                    }
+                    return http1FallbackClient.newCall(freshReq).readCancellable(consume)
                 } catch (retryErr: IOException) {
                     lastErr = retryErr
                     if (!isTransientAbortError(retryErr)) throw retryErr
@@ -747,6 +867,11 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
             throw lastErr
         }
     }
+
+    private suspend fun executeHttpString(request: Request): Pair<Int, String> =
+        executeHttpWithRetry(request) { resp ->
+            resp.code to resp.body?.string().orEmpty()
+        }
 
     private suspend fun executeHttpBytes(request: Request): Pair<Int, ByteArray> {
         return try {
@@ -1210,56 +1335,45 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
     ): CloudChatAttachment = withContext(Dispatchers.IO) {
         val cr = context.contentResolver
         var displayName = "attachment"
-        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) {
-                    displayName = cursor.getString(idx)?.takeIf { it.isNotBlank() } ?: displayName
+        runCatching {
+            cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        displayName = cursor.getString(idx)?.takeIf { it.isNotBlank() } ?: displayName
+                    }
                 }
             }
         }
-        val rawMime = cr.getType(uri)?.lowercase().orEmpty()
+        val rawMime = runCatching { cr.getType(uri)?.lowercase() }.getOrNull().orEmpty()
         val lowerName = displayName.lowercase()
-        val isSvg = rawMime.contains("svg") || lowerName.endsWith(".svg")
-        val isRasterImage = !isSvg && (
+        val lowerPath = uri.lastPathSegment?.lowercase().orEmpty()
+        val isSvgHint = rawMime.contains("svg") ||
+            lowerName.endsWith(".svg") ||
+            lowerName.endsWith(".svgz") ||
+            lowerPath.endsWith(".svg") ||
+            lowerPath.endsWith(".svgz")
+        val isPdfHint = rawMime == "application/pdf" ||
+            lowerName.endsWith(".pdf") ||
+            lowerPath.endsWith(".pdf")
+        val isRasterImage = !isSvgHint && !isPdfHint && (
             rawMime.startsWith("image/") ||
                 lowerName.endsWith(".png") ||
                 lowerName.endsWith(".jpg") ||
                 lowerName.endsWith(".jpeg") ||
-                lowerName.endsWith(".webp")
+                lowerName.endsWith(".webp") ||
+                lowerName.endsWith(".heic") ||
+                lowerName.endsWith(".heif") ||
+                lowerName.endsWith(".avif") ||
+                lowerName.endsWith(".gif") ||
+                lowerName.endsWith(".bmp") ||
+                lowerName.endsWith(".ico") ||
+                lowerName.endsWith(".dng") ||
+                lowerName.endsWith(".tif") ||
+                lowerName.endsWith(".tiff")
             )
 
-        val rawBytes = cr.openInputStream(uri)?.use { input ->
-            val buf = ByteArrayOutputStream()
-            val chunk = ByteArray(8192)
-            var total = 0
-            while (true) {
-                val r = input.read(chunk)
-                if (r <= 0) break
-                total += r
-                if (total > 6 * 1024 * 1024) {
-                    throw IllegalArgumentException("附件文件不能超过 6MB")
-                }
-                buf.write(chunk, 0, r)
-            }
-            buf.toByteArray()
-        } ?: throw IllegalArgumentException("无法读取所选文件")
-
-        if (isRasterImage) {
-            val decoded = SafeBitmaps.decodeByteArray(rawBytes, maxEdge = 1024)
-                ?: throw IllegalArgumentException("无法解析所选图片")
-            val maxEdge = maxOf(decoded.width, decoded.height)
-            val normalized = if (maxEdge > 1024) {
-                val sc = 1024f / maxEdge.toFloat()
-                Bitmap.createScaledBitmap(
-                    decoded,
-                    (decoded.width * sc).toInt().coerceAtLeast(1),
-                    (decoded.height * sc).toInt().coerceAtLeast(1),
-                    true,
-                ).also { if (it !== decoded) decoded.recycle() }
-            } else {
-                decoded
-            }
+        fun buildRasterAttachment(normalized: Bitmap): CloudChatAttachment {
             val thumbEdge = 160
             val thumbSc = minOf(1f, thumbEdge.toFloat() / maxOf(1, maxOf(normalized.width, normalized.height)))
             val thumb = Bitmap.createScaledBitmap(
@@ -1270,47 +1384,118 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
             )
             val pngBytes = bitmapToPngBytes(normalized)
             if (normalized !== thumb) normalized.recycle()
-            return@withContext CloudChatAttachment(
+            val staged = writeStagedAttachmentPayload(context, id, pngBytes)
+            return CloudChatAttachment(
                 id = id,
                 name = displayName,
                 mimeType = "image/png",
                 isImage = true,
                 previewBitmap = thumb,
-                base64Data = Base64.encodeToString(pngBytes, Base64.NO_WRAP),
+                base64Data = if (staged == null) Base64.encodeToString(pngBytes, Base64.NO_WRAP) else "",
+                payloadFile = staged,
             )
         }
 
-        if (isSvg) {
-            val svgText = rawBytes.toString(Charsets.UTF_8).take(32_000)
-            val preview = runCatching { renderSvgToBitmap(context, svgText, 160) }.getOrElse { currentCoroutineContext().ensureActive(); null }
-            val pngB64 = preview?.let { Base64.encodeToString(bitmapToPngBytes(it), Base64.NO_WRAP) }.orEmpty()
-            return@withContext CloudChatAttachment(
+        suspend fun buildSvgAttachment(fullSvgText: String): CloudChatAttachment {
+            val rendered = runCatching { renderExternalSvgToBitmap(context, fullSvgText, 512) }
+                .getOrElse { currentCoroutineContext().ensureActive(); null }
+            val pngBytes = rendered?.let { bitmapToPngBytes(it) }
+            val staged = pngBytes?.let { writeStagedAttachmentPayload(context, id, it) }
+            val fallbackB64 = if (pngBytes != null && staged == null) Base64.encodeToString(pngBytes, Base64.NO_WRAP) else ""
+            val hasRenderedImg = staged != null || fallbackB64.isNotEmpty()
+            val preview = rendered?.let { bmp ->
+                val thumbEdge = 160
+                val longest = maxOf(bmp.width, bmp.height)
+                if (longest > thumbEdge) {
+                    val sc = thumbEdge.toFloat() / longest.toFloat()
+                    Bitmap.createScaledBitmap(
+                        bmp,
+                        (bmp.width * sc).toInt().coerceAtLeast(1),
+                        (bmp.height * sc).toInt().coerceAtLeast(1),
+                        true,
+                    ).also { if (it !== bmp) bmp.recycle() }
+                } else {
+                    bmp
+                }
+            }
+            return CloudChatAttachment(
                 id = id,
                 name = displayName,
-                mimeType = if (pngB64.isNotEmpty()) "image/png" else "image/svg+xml",
-                isImage = pngB64.isNotEmpty(),
+                mimeType = if (hasRenderedImg) "image/png" else "image/svg+xml",
+                isImage = hasRenderedImg,
                 previewBitmap = preview,
-                base64Data = pngB64,
-                textContent = svgText,
+                base64Data = fallbackB64,
+                payloadFile = staged,
+                textContent = fullSvgText.take(32_000),
             )
         }
 
-        val isPdf = rawMime == "application/pdf" || lowerName.endsWith(".pdf")
+        if (isRasterImage) {
+            val normalized = SafeBitmaps.decodeUri(context, uri, maxEdge = 1024)
+                ?: if (!SafeBitmaps.canOpenUri(context, uri)) {
+                    throw IllegalArgumentException("无法读取所选图片，若在云相册或网盘中请先下载到本地")
+                } else {
+                    throw IllegalArgumentException("无法解析所选图片")
+                }
+            return@withContext buildRasterAttachment(normalized)
+        }
+
+        val rawBytes = SafeBitmaps.openUriInputStream(cr, uri)?.use { input ->
+            val buf = ByteArrayOutputStream()
+            val chunk = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val r = input.read(chunk)
+                if (r < 0) break
+                if (r == 0) continue
+                total += r
+                if (total > 6 * 1024 * 1024) {
+                    throw IllegalArgumentException("附件文件不能超过 6MB")
+                }
+                buf.write(chunk, 0, r)
+            }
+            buf.toByteArray()
+        } ?: throw IllegalArgumentException("无法读取所选文件，若在云端请先下载到本地")
+
+        if (isSvgHint) {
+            val fullSvgText = SafeBitmaps.extractSvgText(rawBytes) ?: rawBytes.toString(Charsets.UTF_8)
+            return@withContext buildSvgAttachment(fullSvgText)
+        }
+
+        val isPdf = isPdfHint || (
+            rawBytes.size >= 5 &&
+                rawBytes[0] == '%'.code.toByte() &&
+                rawBytes[1] == 'P'.code.toByte() &&
+                rawBytes[2] == 'D'.code.toByte() &&
+                rawBytes[3] == 'F'.code.toByte() &&
+                rawBytes[4] == '-'.code.toByte()
+            )
         if (isPdf) {
+            val staged = writeStagedAttachmentPayload(context, id, rawBytes)
             return@withContext CloudChatAttachment(
                 id = id,
                 name = displayName,
                 mimeType = "application/pdf",
                 isImage = false,
-                base64Data = Base64.encodeToString(rawBytes, Base64.NO_WRAP),
+                base64Data = if (staged == null) Base64.encodeToString(rawBytes, Base64.NO_WRAP) else "",
+                payloadFile = staged,
                 textContent = "[已上传 PDF 参考文件: $displayName (${rawBytes.size / 1024} KB)]",
             )
         }
 
-        // Treat as text / XML / JSON / Markdown / vector reference file
+        SafeBitmaps.extractSvgText(rawBytes)?.let { fullSvgText ->
+            return@withContext buildSvgAttachment(fullSvgText)
+        }
+
+        // Treat as text / XML / JSON / Markdown / vector reference file, or rescue unlabeled binary images
         val textSlice = rawBytes.copyOfRange(0, minOf(rawBytes.size, 32_768)).toString(Charsets.UTF_8)
         val printableRatio = if (textSlice.isEmpty()) 1f else {
             textSlice.count { it == '\n' || it == '\r' || it == '\t' || it.code >= 32 }.toFloat() / textSlice.length
+        }
+        if (printableRatio < 0.85f) {
+            SafeBitmaps.decodeByteArray(rawBytes, maxEdge = 1024)?.let { decoded ->
+                return@withContext buildRasterAttachment(decoded)
+            }
         }
         val resolvedText = if (printableRatio >= 0.85f) {
             textSlice.take(24_000)
@@ -1349,7 +1534,6 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         history: List<AiHistoryTurn>,
         userInstruction: String,
         currentAttachments: List<CloudChatAttachment> = emptyList(),
-        baseBundle: GeneratedStudioBundle? = null,
         aiConfig: CloudAiConfig,
         styleConfig: StudioStyleConfig,
         includeLargeTiles: Boolean = false,
@@ -1438,8 +1622,8 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                         composer = composer,
                         rawResp = rawResp,
                         targetMode = targetMode,
-                        baseBundle = baseBundle,
                         styleConfig = styleConfig,
+                        includeLargeTiles = includeLargeTiles,
                         previousAssets = previousAssets,
                     )
                 }
@@ -1487,7 +1671,19 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                         inlineBmp = retried.second
                     }
                     if (inlineBmp != null) {
-                        val updated = composer.composeFromCloudRedraw(inlineBmp, alreadyTransparentForeground = false, targetMode, baseBundle, styleConfig)
+                        val updated = try {
+                            composer.composeFromCloudRedraw(
+                                aiBitmap = inlineBmp,
+                                alreadyTransparentForeground = false,
+                                targetMode = targetMode,
+                                baseBundle = null,
+                                config = styleConfig,
+                                includeLargeTiles = includeLargeTiles,
+                            )
+                        } catch (t: Throwable) {
+                            inlineBmp.recycle()
+                            throw t
+                        }
                         val note = cleanModelReplyNote(rawResp, "已按要求生成${targetMode.title}")
                         CloudRedrawResult(updated, inlineBmp, false, note, note)
                     } else {
@@ -1496,8 +1692,8 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                             composer = composer,
                             rawResp = rawResp,
                             targetMode = targetMode,
-                            baseBundle = baseBundle,
                             styleConfig = styleConfig,
+                            includeLargeTiles = includeLargeTiles,
                             previousAssets = previousAssets,
                         )
                     }
@@ -1544,15 +1740,15 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                         composer = composer,
                         rawResp = rawResp,
                         targetMode = targetMode,
-                        baseBundle = baseBundle,
                         styleConfig = styleConfig,
+                        includeLargeTiles = includeLargeTiles,
                         previousAssets = previousAssets,
                     )
                 }
 
                 EndpointKind.OPENAI_IMAGES -> {
-                    val userImgBytes = currentAttachments.firstOrNull { it.isImage && it.base64Data.isNotEmpty() }
-                        ?.let { Base64.decode(it.base64Data, Base64.DEFAULT) }
+                    val userImgBytes = currentAttachments.firstOrNull { it.isImage && it.hasBinaryPayload() }
+                        ?.resolveRawBytes()
                     val refBytes = userImgBytes ?: if (latestPreviewOrNull != null && !latestPreviewOrNull.isRecycled && history.isNotEmpty()) {
                         bitmapToPngBytes(latestPreviewOrNull)
                     } else {
@@ -1572,7 +1768,19 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                         pngBytes = refBytes,
                         colorHint = colorHint,
                     )
-                    val updated = composer.composeFromCloudRedraw(bmp, alreadyTransparentForeground = false, targetMode, baseBundle, styleConfig)
+                    val updated = try {
+                        composer.composeFromCloudRedraw(
+                            aiBitmap = bmp,
+                            alreadyTransparentForeground = false,
+                            targetMode = targetMode,
+                            baseBundle = null,
+                            config = styleConfig,
+                            includeLargeTiles = includeLargeTiles,
+                        )
+                    } catch (t: Throwable) {
+                        bmp.recycle()
+                        throw t
+                    }
                     CloudRedrawResult(updated, bmp, false, "已按要求生成${targetMode.title}", "")
                 }
 
@@ -1592,7 +1800,6 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                         currentAttachments = currentAttachments,
                         origBase64Png = origBase64,
                         colorHint = colorHint,
-                        baseBundle = baseBundle,
                         styleConfig = styleConfig,
                         includeLargeTiles = includeLargeTiles,
                         previousAssets = previousAssets,
@@ -1613,8 +1820,12 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
     private fun extractDominantHexHint(bmp: Bitmap): String {
         if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return ""
         return runCatching {
-            val w = bmp.width
-            val h = bmp.height
+            val safeBmp = SafeBitmaps.ensureSoftwareArgb(bmp, recycleInputIfConverted = false)
+            val w = safeBmp.width
+            val h = safeBmp.height
+            val allPx = IntArray(w * h)
+            safeBmp.getPixels(allPx, 0, w, 0, 0, w, h)
+            if (safeBmp !== bmp) safeBmp.recycle()
 
             class ColorBucket(var count: Int = 0, var sumR: Long = 0, var sumG: Long = 0, var sumB: Long = 0) {
                 fun toHex(): String {
@@ -1630,8 +1841,9 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                 val buckets = HashMap<Int, ColorBucket>()
                 val step = maxOf(2, minOf(w, h) / 40)
                 for (y in y0 until y1 step step) {
+                    val ro = y * w
                     for (x in x0 until x1 step step) {
-                        val px = bmp.getPixel(x, y)
+                        val px = allPx[ro + x]
                         if (Color.alpha(px) < 190) continue
                         val r = Color.red(px)
                         val g = Color.green(px)
@@ -2086,8 +2298,8 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         composer: UnifiedIconComposer,
         rawResp: String,
         targetMode: IconTargetMode,
-        baseBundle: GeneratedStudioBundle?,
         styleConfig: StudioStyleConfig,
+        includeLargeTiles: Boolean = true,
         previousAssets: CloudRedrawPreviousAssets? = null,
     ): CloudRedrawResult {
         val hasSvg = rawResp.contains("<svg", ignoreCase = true) && rawResp.contains("</svg>", ignoreCase = true)
@@ -2099,21 +2311,50 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                     SafeBitmaps.decodeByteArray(bytes, maxEdge = 1536)
                 }.getOrNull()
                 if (decoded != null) {
-                    val updated = composer.composeFromCloudRedraw(decoded, alreadyTransparentForeground = false, targetMode, baseBundle, styleConfig)
+                    val updated = try {
+                        composer.composeFromCloudRedraw(
+                            aiBitmap = decoded,
+                            alreadyTransparentForeground = false,
+                            targetMode = targetMode,
+                            baseBundle = null,
+                            config = styleConfig,
+                            includeLargeTiles = includeLargeTiles,
+                        )
+                    } catch (t: Throwable) {
+                        decoded.recycle()
+                        throw t
+                    }
                     return CloudRedrawResult(updated, decoded, false, "已按要求生成${targetMode.title}", "")
                 }
             }
             MARKDOWN_IMAGE_URL_REGEX.find(rawResp)?.groupValues?.getOrNull(1)?.let { imgUrl ->
-                val decoded = runCatching {
+                val decoded = try {
                     val (dlCode, bytes) = executeHttpBytes(Request.Builder().url(imgUrl).build())
                     if (dlCode in 200..299 && bytes.isNotEmpty()) {
                         SafeBitmaps.decodeByteArray(bytes, maxEdge = 1536)
                     } else {
                         null
                     }
-                }.getOrNull()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    currentCoroutineContext().ensureActive()
+                    null
+                }
                 if (decoded != null) {
-                    val updated = composer.composeFromCloudRedraw(decoded, alreadyTransparentForeground = false, targetMode, baseBundle, styleConfig)
+                    val updated = try {
+                        composer.composeFromCloudRedraw(
+                            aiBitmap = decoded,
+                            alreadyTransparentForeground = false,
+                            targetMode = targetMode,
+                            baseBundle = null,
+                            config = styleConfig,
+                            includeLargeTiles = includeLargeTiles,
+                        )
+                    } catch (t: Throwable) {
+                        decoded.recycle()
+                        throw t
+                    }
                     return CloudRedrawResult(updated, decoded, false, "已按要求生成${targetMode.title}", "")
                 }
             }
@@ -2125,8 +2366,8 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
             parsed = parsed,
             rawOutput = rawResp,
             targetMode = targetMode,
-            baseBundle = baseBundle,
             styleConfig = styleConfig,
+            includeLargeTiles = includeLargeTiles,
             previousAssets = previousAssets,
         )
     }
@@ -2186,18 +2427,30 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                 put("content", skillMd)
             })
 
-            fun buildOpenAiUserContent(textPrompt: String, includeOrigIcon: Boolean, atts: List<CloudChatAttachment>): Any {
+            fun buildOpenAiUserContent(
+                textPrompt: String,
+                includeOrigIcon: Boolean,
+                atts: List<CloudChatAttachment>,
+                includeBinaryPayloads: Boolean = true,
+            ): Any {
                 val fullText = buildTextWithFileAttachments(textPrompt, atts)
                 if (!allowVisionBlocks) return fullText
-                val imgAtts = atts.filter { it.isImage && it.base64Data.isNotEmpty() }
-                if (!includeOrigIcon && imgAtts.isEmpty()) return fullText
+                val imgPayloads = if (includeBinaryPayloads) {
+                    atts.mapNotNull { att ->
+                        if (!att.isImage) null
+                        else att.resolveBase64Data().takeIf { it.isNotEmpty() }?.let { att.mimeType to it }
+                    }
+                } else {
+                    emptyList()
+                }
+                if (!includeOrigIcon && imgPayloads.isEmpty()) return fullText
                 return JSONArray().apply {
                     put(JSONObject().put("type", "text").put("text", fullText))
                     if (includeOrigIcon) {
                         put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:image/png;base64,$origBase64Png")))
                     }
-                    for (img in imgAtts) {
-                        put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:${img.mimeType};base64,${img.base64Data}")))
+                    for ((mime, b64) in imgPayloads) {
+                        put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:$mime;base64,$b64")))
                     }
                 }
             }
@@ -2215,8 +2468,9 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                     )
                 })
             } else {
+                val binaryTurnIndices = recentBinaryAttachmentTurnIndices(history)
                 var attachedImage = false
-                for (turn in history) {
+                for ((turnIdx, turn) in history.withIndex()) {
                     if (turn.isUser) {
                         val includeOrig = !attachedImage
                         if (includeOrig) attachedImage = true
@@ -2227,7 +2481,15 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                         }
                         messages.put(JSONObject().apply {
                             put("role", "user")
-                            put("content", buildOpenAiUserContent(prefix, includeOrigIcon = includeOrig, atts = turn.attachments))
+                            put(
+                                "content",
+                                buildOpenAiUserContent(
+                                    prefix,
+                                    includeOrigIcon = includeOrig,
+                                    atts = turn.attachments,
+                                    includeBinaryPayloads = turnIdx in binaryTurnIndices,
+                                ),
+                            )
                         })
                     } else if (turn.rawModelSvgOrReply.isNotBlank()) {
                         messages.put(JSONObject().put("role", "assistant").put("content", turn.rawModelSvgOrReply))
@@ -2322,21 +2584,43 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
             if (streamSse) {
                 reqBuilder.header("Accept", "text/event-stream, application/json")
             }
-            return executeHttpString(
-                reqBuilder
-                    .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                    .build(),
-            )
+            val req = reqBuilder
+                .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            if (!streamSse) {
+                return executeHttpString(req)
+            }
+            return executeHttpWithRetry(req) { resp ->
+                if (resp.code !in 200..299) {
+                    resp.code to resp.body?.string().orEmpty()
+                } else {
+                    val ct = resp.header("Content-Type").orEmpty().lowercase()
+                    if (ct.contains("text/event-stream")) {
+                        val reader = resp.body?.charStream()?.buffered()
+                        val streamed = if (reader != null) reader.use { extractChatContentFromSse(it) } else ""
+                        resp.code to ("\u0000SSE_PARSED\u0000" + streamed)
+                    } else {
+                        resp.code to resp.body?.string().orEmpty()
+                    }
+                }
+            }
         }
 
         fun extractContentFromChatBody(rawBody: String): String {
-            if (looksLikeSseStream(rawBody)) {
-                return extractChatContentFromSse(rawBody)
+            if (rawBody.startsWith("\u0000SSE_PARSED\u0000")) {
+                return rawBody.removePrefix("\u0000SSE_PARSED\u0000")
             }
-            val msgObj = JSONObject(rawBody)
-                .getJSONArray("choices")
-                .getJSONObject(0)
-                .getJSONObject("message")
+            if (looksLikeSseStream(rawBody)) {
+                return rawBody.reader().buffered().use { extractChatContentFromSse(it) }
+            }
+            val rootObj = JSONObject(rawBody)
+            if (rootObj.has("error") && !rootObj.has("choices")) {
+                throw IOException(extractApiErrorMsg(rawBody))
+            }
+            val msgObj = rootObj.optJSONArray("choices")
+                ?.optJSONObject(0)
+                ?.optJSONObject("message")
+                ?: throw IOException("API 未返回有效的 choices 消息结构")
             val contentAny = msgObj.opt("content")
             return if (contentAny is JSONArray) {
                 buildString {
@@ -2459,30 +2743,59 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         return t.startsWith("data:") || t.startsWith("event:") || t.startsWith(":") || t.startsWith("id:") || t.startsWith("retry:")
     }
 
-    private fun ssePayloads(raw: String): Sequence<String> = sequence {
+    private fun ssePayloads(reader: BufferedReader): Sequence<String> = sequence {
         val data = ArrayList<String>()
-        for (line in raw.lineSequence()) {
-            if (line.startsWith("data:")) {
-                data.add(line.removePrefix("data:").removePrefix(" "))
-            } else if (line.isEmpty() && data.isNotEmpty()) {
-                yield(data.joinToString("\n"))
-                data.clear()
+        var hasData = false
+        while (true) {
+            val line = reader.readLine() ?: break
+            if (line.startsWith(":")) {
+                // Valid W3C SSE comment / heartbeat line (e.g. ": keep-alive" or ":")
+                continue
             }
+            if (line.isEmpty()) {
+                if (hasData) {
+                    yield(data.joinToString("\n"))
+                    data.clear()
+                    hasData = false
+                }
+                continue
+            }
+            val colon = line.indexOf(':')
+            val field = if (colon >= 0) line.substring(0, colon) else line
+            val value = if (colon >= 0) {
+                val after = line.substring(colon + 1)
+                if (after.startsWith(" ")) after.substring(1) else after
+            } else {
+                ""
+            }
+            if (field == "data") {
+                data.add(value)
+                hasData = true
+            }
+            // Non-data SSE fields (event:, id:, retry:) are accepted & ignored without emitting payloads.
         }
-        if (data.isNotEmpty()) yield(data.joinToString("\n"))
+        if (hasData) yield(data.joinToString("\n"))
     }
 
-    private fun extractChatContentFromSse(raw: String): String {
+    private fun extractChatContentFromSse(reader: BufferedReader): String {
         val text = StringBuilder()
         var finished = false
-        for (payload in ssePayloads(raw)) {
-            if (payload.trim() == "[DONE]") {
+        for (payload in ssePayloads(reader)) {
+            val trimmed = payload.trim()
+            if (trimmed.isEmpty()) continue
+            if (trimmed == "[DONE]") {
                 finished = true
                 break
             }
-            val obj = JSONObject(payload)
-            if (obj.has("error")) throw IOException(extractApiErrorMsg(payload))
-            val choice = obj.optJSONArray("choices")?.optJSONObject(0) ?: continue
+            val obj = try {
+                JSONObject(trimmed)
+            } catch (e: Exception) {
+                throw IOException("流式响应数据帧损坏，请重试", e)
+            }
+            if (obj.has("error")) throw IOException(extractApiErrorMsg(trimmed))
+            val choices = obj.optJSONArray("choices")
+            if (choices == null || choices.length() == 0) continue
+            val choice = choices.optJSONObject(0) ?: continue
             val reason = choice.optCleanString("finish_reason")
             if (reason == "length" || reason == "content_filter") throw IOException("模型输出未完成（$reason）")
             if (reason.isNotBlank()) finished = true
@@ -2490,20 +2803,29 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
             if (delta.isNotEmpty()) text.append(delta)
             else choice.optJSONObject("message")?.let { text.append(it.optCleanString("content")) }
         }
-        if (!finished) throw IOException("流式响应提前中断，请重试")
+        if (!finished) {
+            throw IOException("流式响应提前中断，请重试")
+        }
         return text.toString()
     }
 
-    private fun extractResponsesFromSse(raw: String): Pair<JSONObject?, String> {
+    private fun extractResponsesFromSse(reader: BufferedReader): Pair<JSONObject?, String> {
         var completed: JSONObject? = null
         var finished = false
         val text = StringBuilder()
-        for (payload in ssePayloads(raw)) {
-            if (payload.trim() == "[DONE]") {
+        for (payload in ssePayloads(reader)) {
+            val trimmed = payload.trim()
+            if (trimmed.isEmpty()) continue
+            if (trimmed == "[DONE]") {
                 finished = true
                 break
             }
-            val obj = JSONObject(payload)
+            val obj = try {
+                JSONObject(trimmed)
+            } catch (e: Exception) {
+                throw IOException("流式响应数据帧损坏，请重试", e)
+            }
+            if (obj.has("error") && !obj.has("type")) throw IOException(extractApiErrorMsg(trimmed))
             when (obj.optCleanString("type")) {
                 "error", "response.failed", "response.incomplete" -> throw IOException("模型响应未完成，请重试")
                 "response.completed" -> {
@@ -2517,7 +2839,9 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                 }
             }
         }
-        if (!finished) throw IOException("流式响应提前中断，请重试")
+        if (!finished && completed == null) {
+            throw IOException("流式响应提前中断，请重试")
+        }
         return completed to text.toString()
     }
 
@@ -2542,7 +2866,12 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
 
         fun buildInputArr(allowVisionBlocks: Boolean): JSONArray {
             val contourLine = if (!allowVisionBlocks) contourHintProvider() else ""
-            fun buildInputUserBlock(textPrompt: String, includeOrigIcon: Boolean, atts: List<CloudChatAttachment>): JSONObject {
+            fun buildInputUserBlock(
+                textPrompt: String,
+                includeOrigIcon: Boolean,
+                atts: List<CloudChatAttachment>,
+                includeBinaryPayloads: Boolean = true,
+            ): JSONObject {
                 val fullText = buildTextWithFileAttachments(textPrompt, atts)
                 val contentArr = JSONArray().apply {
                     put(JSONObject().put("type", "input_text").put("text", fullText))
@@ -2550,9 +2879,14 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                         if (includeOrigIcon) {
                             put(JSONObject().put("type", "input_image").put("image_url", "data:image/png;base64,$origBase64Png"))
                         }
-                        for (att in atts) {
-                            if (att.isImage && att.base64Data.isNotEmpty()) {
-                                put(JSONObject().put("type", "input_image").put("image_url", "data:${att.mimeType};base64,${att.base64Data}"))
+                        if (includeBinaryPayloads) {
+                            for (att in atts) {
+                                if (att.isImage) {
+                                    val b64 = att.resolveBase64Data()
+                                    if (b64.isNotEmpty()) {
+                                        put(JSONObject().put("type", "input_image").put("image_url", "data:${att.mimeType};base64,$b64"))
+                                    }
+                                }
                             }
                         }
                     }
@@ -2570,8 +2904,9 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                     ),
                 )
             } else {
+                val binaryTurnIndices = recentBinaryAttachmentTurnIndices(history)
                 var attachedImg = false
-                for (turn in history) {
+                for ((turnIdx, turn) in history.withIndex()) {
                     if (turn.isUser) {
                         val includeOrig = !attachedImg
                         if (includeOrig) attachedImg = true
@@ -2580,7 +2915,14 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                         } else {
                             turn.text
                         }
-                        inputArr.put(buildInputUserBlock(prefix, includeOrigIcon = includeOrig, atts = turn.attachments))
+                        inputArr.put(
+                            buildInputUserBlock(
+                                prefix,
+                                includeOrigIcon = includeOrig,
+                                atts = turn.attachments,
+                                includeBinaryPayloads = turnIdx in binaryTurnIndices,
+                            ),
+                        )
                     } else if (turn.rawModelSvgOrReply.isNotBlank()) {
                         inputArr.put(
                             JSONObject()
@@ -2689,7 +3031,7 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         }
 
         val root = if (looksLikeSseStream(respText)) {
-            val (completedRoot, deltaText) = extractResponsesFromSse(respText)
+            val (completedRoot, deltaText) = respText.reader().buffered().use { extractResponsesFromSse(it) }
             completedRoot ?: return (deltaText to null)
         } else {
             JSONObject(respText)
@@ -2753,7 +3095,12 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
     ): String {
         val paletteLine = if (colorHint.isNotBlank()) "\n原图标提取主色参考：$colorHint" else ""
 
-        fun buildClaudeUserContent(textPrompt: String, includeOrigIcon: Boolean, atts: List<CloudChatAttachment>): JSONArray {
+        fun buildClaudeUserContent(
+            textPrompt: String,
+            includeOrigIcon: Boolean,
+            atts: List<CloudChatAttachment>,
+            includeBinaryPayloads: Boolean = true,
+        ): JSONArray {
             val fullText = buildTextWithFileAttachments(textPrompt, atts)
             return JSONArray().apply {
                 if (includeOrigIcon) {
@@ -2769,19 +3116,24 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                             ),
                     )
                 }
-                for (att in atts) {
-                    if (att.isImage && att.base64Data.isNotEmpty()) {
-                        put(
-                            JSONObject()
-                                .put("type", "image")
-                                .put(
-                                    "source",
+                if (includeBinaryPayloads) {
+                    for (att in atts) {
+                        if (att.isImage) {
+                            val b64 = att.resolveBase64Data()
+                            if (b64.isNotEmpty()) {
+                                put(
                                     JSONObject()
-                                        .put("type", "base64")
-                                        .put("media_type", att.mimeType)
-                                        .put("data", att.base64Data),
-                                ),
-                        )
+                                        .put("type", "image")
+                                        .put(
+                                            "source",
+                                            JSONObject()
+                                                .put("type", "base64")
+                                                .put("media_type", att.mimeType)
+                                                .put("data", b64),
+                                        ),
+                                )
+                            }
+                        }
                     }
                 }
                 put(JSONObject().put("type", "text").put("text", fullText))
@@ -2803,8 +3155,9 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                     ),
             )
         } else {
+            val binaryTurnIndices = recentBinaryAttachmentTurnIndices(history)
             var attachedImg = false
-            for (turn in history) {
+            for ((turnIdx, turn) in history.withIndex()) {
                 if (turn.isUser) {
                     val includeOrig = !attachedImg
                     if (includeOrig) attachedImg = true
@@ -2816,7 +3169,15 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                     messages.put(
                         JSONObject()
                             .put("role", "user")
-                            .put("content", buildClaudeUserContent(prefix, includeOrigIcon = includeOrig, atts = turn.attachments)),
+                            .put(
+                                "content",
+                                buildClaudeUserContent(
+                                    prefix,
+                                    includeOrigIcon = includeOrig,
+                                    atts = turn.attachments,
+                                    includeBinaryPayloads = turnIdx in binaryTurnIndices,
+                                ),
+                            ),
                     )
                 } else if (turn.rawModelSvgOrReply.isNotBlank()) {
                     messages.put(JSONObject().put("role", "assistant").put("content", turn.rawModelSvgOrReply))
@@ -2972,7 +3333,6 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         currentAttachments: List<CloudChatAttachment>,
         origBase64Png: String,
         colorHint: String = "",
-        baseBundle: GeneratedStudioBundle?,
         styleConfig: StudioStyleConfig,
         includeLargeTiles: Boolean = false,
         previousAssets: CloudRedrawPreviousAssets? = null,
@@ -2980,16 +3340,26 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         val wantsNativeImage = modelName.contains("image", ignoreCase = true) || modelName.contains("imagen", ignoreCase = true)
         val paletteLine = if (colorHint.isNotBlank()) "\n原图标提取主色参考：$colorHint" else ""
 
-        fun buildGeminiUserParts(textPrompt: String, includeOrigIcon: Boolean, atts: List<CloudChatAttachment>): JSONArray {
+        fun buildGeminiUserParts(
+            textPrompt: String,
+            includeOrigIcon: Boolean,
+            atts: List<CloudChatAttachment>,
+            includeBinaryPayloads: Boolean = true,
+        ): JSONArray {
             val fullText = buildTextWithFileAttachments(textPrompt, atts)
             return JSONArray().apply {
                 put(JSONObject().put("text", fullText))
                 if (includeOrigIcon) {
                     put(JSONObject().put("inlineData", JSONObject().put("mimeType", "image/png").put("data", origBase64Png)))
                 }
-                for (att in atts) {
-                    if (att.base64Data.isNotEmpty() && (att.isImage || att.mimeType == "application/pdf")) {
-                        put(JSONObject().put("inlineData", JSONObject().put("mimeType", att.mimeType).put("data", att.base64Data)))
+                if (includeBinaryPayloads) {
+                    for (att in atts) {
+                        if (att.isImage || att.mimeType == "application/pdf") {
+                            val b64 = att.resolveBase64Data()
+                            if (b64.isNotEmpty()) {
+                                put(JSONObject().put("inlineData", JSONObject().put("mimeType", att.mimeType).put("data", b64)))
+                            }
+                        }
                     }
                 }
             }
@@ -3009,8 +3379,9 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                 )
             })
         } else {
+            val binaryTurnIndices = recentBinaryAttachmentTurnIndices(history)
             var attachedImg = false
-            for (turn in history) {
+            for ((turnIdx, turn) in history.withIndex()) {
                 if (turn.isUser) {
                     val includeOrig = !attachedImg
                     if (includeOrig) attachedImg = true
@@ -3018,7 +3389,15 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                     contents.put(
                         JSONObject()
                             .put("role", "user")
-                            .put("parts", buildGeminiUserParts(prefix, includeOrigIcon = includeOrig, atts = turn.attachments)),
+                            .put(
+                                "parts",
+                                buildGeminiUserParts(
+                                    prefix,
+                                    includeOrigIcon = includeOrig,
+                                    atts = turn.attachments,
+                                    includeBinaryPayloads = turnIdx in binaryTurnIndices,
+                                ),
+                            ),
                     )
                 } else if (turn.rawModelSvgOrReply.isNotBlank()) {
                     contents.put(JSONObject().apply {
@@ -3077,16 +3456,20 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
             throw IllegalStateException("Gemini 请求失败 (HTTP $code): ${extractApiErrorMsg(respText)}")
         }
 
-        val parts = JSONObject(respText)
-            .getJSONArray("candidates")
-            .getJSONObject(0)
-            .getJSONObject("content")
-            .getJSONArray("parts")
+        val geminiRoot = JSONObject(respText)
+        val firstCand = geminiRoot.optJSONArray("candidates")?.optJSONObject(0)
+        val parts = firstCand?.optJSONObject("content")?.optJSONArray("parts")
+        if (parts == null || parts.length() == 0) {
+            val reason = geminiRoot.optJSONObject("promptFeedback")?.optCleanString("blockReason")?.takeIf { it.isNotEmpty() }
+                ?: firstCand?.optCleanString("finishReason")?.takeIf { it.isNotEmpty() }
+                ?: "空候选内容"
+            throw IllegalStateException("Gemini 未返回有效内容（$reason），请调整描述或重试")
+        }
 
         val combinedText = StringBuilder()
         var nativeBmp: Bitmap? = null
         for (i in 0 until parts.length()) {
-            val part = parts.getJSONObject(i)
+            val part = parts.optJSONObject(i) ?: continue
             val inline = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data")
             if (inline != null && nativeBmp == null) {
                 val imgB64 = inline.optCleanString("data")
@@ -3099,7 +3482,19 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         }
 
         if (nativeBmp != null) {
-            val updated = composer.composeFromCloudRedraw(nativeBmp, alreadyTransparentForeground = false, mode, baseBundle, styleConfig)
+            val updated = try {
+                composer.composeFromCloudRedraw(
+                    aiBitmap = nativeBmp,
+                    alreadyTransparentForeground = false,
+                    targetMode = mode,
+                    baseBundle = null,
+                    config = styleConfig,
+                    includeLargeTiles = includeLargeTiles,
+                )
+            } catch (t: Throwable) {
+                nativeBmp.recycle()
+                throw t
+            }
             val reply = combinedText.toString().trim().ifEmpty { "已按要求生成${mode.title}" }
             return CloudRedrawResult(updated, nativeBmp, false, reply, reply)
         }
@@ -3144,8 +3539,8 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
             parsed = parsed,
             rawOutput = rawOut,
             targetMode = mode,
-            baseBundle = baseBundle,
             styleConfig = styleConfig,
+            includeLargeTiles = includeLargeTiles,
             previousAssets = previousAssets,
         )
     }
@@ -3169,13 +3564,23 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         if (targetMode == IconTargetMode.ART_PLUS) {
             val dual = trySplitArtPlusDualSvg(svgCode)
             if (dual != null) {
-                val pair = runCatching {
-                    val bg = renderSvgToRectBitmap(context, dual.first, widthPx, heightPx)
-                    val fg = renderSvgToRectBitmap(context, dual.second, widthPx, heightPx)
-                    bg to fg
-                }.getOrNull()
-                if (pair != null) {
-                    val (bg, fg) = pair
+                var bg: Bitmap? = null
+                var fg: Bitmap? = null
+                try {
+                    bg = renderSvgToRectBitmap(context, dual.first, widthPx, heightPx)
+                    fg = renderSvgToRectBitmap(context, dual.second, widthPx, heightPx)
+                } catch (ce: CancellationException) {
+                    bg?.recycle()
+                    fg?.recycle()
+                    throw ce
+                } catch (_: Throwable) {
+                    bg?.recycle()
+                    fg?.recycle()
+                    currentCoroutineContext().ensureActive()
+                    bg = null
+                    fg = null
+                }
+                if (bg != null && fg != null) {
                     if (hasVisibleOpaquePixels(fg, minRatio = 0.002f) && hasVisibleOpaquePixels(bg, minRatio = 0.15f)) {
                         return fg to bg
                     }
@@ -3184,7 +3589,14 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                 }
             }
         }
-        val fg = runCatching { renderSvgToRectBitmap(context, svgCode, widthPx, heightPx) }.getOrNull()
+        val fg = try {
+            renderSvgToRectBitmap(context, svgCode, widthPx, heightPx)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            currentCoroutineContext().ensureActive()
+            null
+        }
         if (fg != null && hasVisibleOpaquePixels(fg, minRatio = 0.002f)) {
             return fg to null
         }
@@ -3198,141 +3610,195 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         parsed: ParsedMultiSlotSvgs,
         rawOutput: String,
         targetMode: IconTargetMode,
-        baseBundle: GeneratedStudioBundle?,
         styleConfig: StudioStyleConfig,
+        includeLargeTiles: Boolean = true,
         previousAssets: CloudRedrawPreviousAssets? = null,
     ): CloudRedrawResult {
-        val (newFg2x1, newBg2x1) = renderOptionalSlotSvg(context, parsed.svg2x1, targetMode, 820, 240)
-        val (newFg1x2, newBg1x2) = renderOptionalSlotSvg(context, parsed.svg1x2, targetMode, 240, 820)
-        val (newFg2x2, newBg2x2) = renderOptionalSlotSvg(context, parsed.svg2x2, targetMode, 704, 704)
+        var newFg2x1: Bitmap? = null
+        var newBg2x1: Bitmap? = null
+        var newFg1x2: Bitmap? = null
+        var newBg1x2: Bitmap? = null
+        var newFg2x2: Bitmap? = null
+        var newBg2x2: Bitmap? = null
+        var mergedSlots: CloudMultiRatioSlots? = null
+        var succeeded = false
+        try {
+            val s21 = renderOptionalSlotSvg(context, parsed.svg2x1, targetMode, 820, 240)
+            newFg2x1 = s21.first; newBg2x1 = s21.second
+            val s12 = renderOptionalSlotSvg(context, parsed.svg1x2, targetMode, 240, 820)
+            newFg1x2 = s12.first; newBg1x2 = s12.second
+            val s22 = renderOptionalSlotSvg(context, parsed.svg2x2, targetMode, 704, 704)
+            newFg2x2 = s22.first; newBg2x2 = s22.second
 
-        val prevSlots = previousAssets?.multiRatioSlots
-        fun copyPrevIfUnused(newBmp: Bitmap?, prevBmp: Bitmap?): Bitmap? {
-            if (newBmp != null) return newBmp
-            if (prevBmp != null && !prevBmp.isRecycled) {
-                return SafeBitmaps.copySoftwareArgb(prevBmp)
+            val prevSlots = previousAssets?.multiRatioSlots
+            fun copyPrevIfUnused(newBmp: Bitmap?, prevBmp: Bitmap?): Bitmap? {
+                if (newBmp != null) return newBmp
+                if (prevBmp != null && !prevBmp.isRecycled) {
+                    return SafeBitmaps.copySoftwareArgb(prevBmp)
+                }
+                return null
             }
-            return null
-        }
 
-        val mergedSlots = if (parsed.svg1x1 == null && previousAssets != null) {
-            // Partial slot-only follow-up edit (e.g. user only asked to tweak 2x1 or 1x2)
-            CloudMultiRatioSlots(
-                fg2x1 = copyPrevIfUnused(newFg2x1, prevSlots?.fg2x1),
-                bg2x1 = copyPrevIfUnused(newBg2x1, prevSlots?.bg2x1),
-                fg1x2 = copyPrevIfUnused(newFg1x2, prevSlots?.fg1x2),
-                bg1x2 = copyPrevIfUnused(newBg1x2, prevSlots?.bg1x2),
-                fg2x2 = copyPrevIfUnused(newFg2x2, prevSlots?.fg2x2),
-                bg2x2 = copyPrevIfUnused(newBg2x2, prevSlots?.bg2x2),
-            ).takeIf { it.hasAny }
-        } else {
-            CloudMultiRatioSlots(
-                fg2x1 = newFg2x1,
-                bg2x1 = newBg2x1,
-                fg1x2 = newFg1x2,
-                bg1x2 = newBg1x2,
-                fg2x2 = newFg2x2,
-                bg2x2 = newBg2x2,
-            ).takeIf { it.hasAny }
-        }
+            mergedSlots = if (parsed.svg1x1 == null && previousAssets != null) {
+                // Partial slot-only follow-up edit (e.g. user only asked to tweak 2x1 or 1x2)
+                CloudMultiRatioSlots(
+                    fg2x1 = copyPrevIfUnused(newFg2x1, prevSlots?.fg2x1),
+                    bg2x1 = copyPrevIfUnused(newBg2x1, prevSlots?.bg2x1),
+                    fg1x2 = copyPrevIfUnused(newFg1x2, prevSlots?.fg1x2),
+                    bg1x2 = copyPrevIfUnused(newBg1x2, prevSlots?.bg1x2),
+                    fg2x2 = copyPrevIfUnused(newFg2x2, prevSlots?.fg2x2),
+                    bg2x2 = copyPrevIfUnused(newBg2x2, prevSlots?.bg2x2),
+                ).takeIf { it.hasAny }
+            } else {
+                CloudMultiRatioSlots(
+                    fg2x1 = newFg2x1,
+                    bg2x1 = newBg2x1,
+                    fg1x2 = newFg1x2,
+                    bg1x2 = newBg1x2,
+                    fg2x2 = newFg2x2,
+                    bg2x2 = newBg2x2,
+                ).takeIf { it.hasAny }
+            }
+            // Ownership transferred to mergedSlots
+            newFg2x1 = null; newBg2x1 = null; newFg1x2 = null; newBg1x2 = null; newFg2x2 = null; newBg2x2 = null
 
-        if (parsed.svg1x1 == null && previousAssets != null && !previousAssets.rawBitmap.isRecycled) {
-            val rawCopy = SafeBitmaps.copySoftwareArgb(previousAssets.rawBitmap)
-            val artBgCopy = previousAssets.artBgBitmap?.takeIf { !it.isRecycled }?.let { SafeBitmaps.copySoftwareArgb(it) }
-            val updated = composer.composeFromCloudRedraw(
-                aiBitmap = rawCopy,
-                alreadyTransparentForeground = previousAssets.transparentForeground,
-                targetMode = targetMode,
-                baseBundle = baseBundle,
-                config = styleConfig,
-                artBgBitmap = artBgCopy,
-                multiRatioSlots = mergedSlots,
-            )
-            return CloudRedrawResult(
-                bundle = updated,
-                rawBitmap = rawCopy,
-                transparentForeground = previousAssets.transparentForeground,
-                replyText = parsed.note,
-                rawModelOutput = rawOutput,
-                artBgBitmap = artBgCopy,
-                multiRatioSlots = mergedSlots,
-            )
-        }
+            if (parsed.svg1x1 == null && previousAssets != null && !previousAssets.rawBitmap.isRecycled) {
+                val rawCopy = SafeBitmaps.copySoftwareArgb(previousAssets.rawBitmap)
+                val artBgCopy = previousAssets.artBgBitmap?.takeIf { !it.isRecycled }?.let { SafeBitmaps.copySoftwareArgb(it) }
+                val updated = try {
+                    composer.composeFromCloudRedraw(
+                        aiBitmap = rawCopy,
+                        alreadyTransparentForeground = previousAssets.transparentForeground,
+                        targetMode = targetMode,
+                        baseBundle = null,
+                        config = styleConfig,
+                        artBgBitmap = artBgCopy,
+                        multiRatioSlots = mergedSlots,
+                        includeLargeTiles = includeLargeTiles,
+                    )
+                } catch (t: Throwable) {
+                    rawCopy.recycle()
+                    artBgCopy?.recycle()
+                    throw t
+                }
+                succeeded = true
+                return CloudRedrawResult(
+                    bundle = updated,
+                    rawBitmap = rawCopy,
+                    transparentForeground = previousAssets.transparentForeground,
+                    replyText = parsed.note,
+                    rawModelOutput = rawOutput,
+                    artBgBitmap = artBgCopy,
+                    multiRatioSlots = mergedSlots,
+                )
+            }
 
-        val svg = parsed.svg1x1
-            ?: parsed.svg2x2
-            ?: throw IllegalStateException("AI 未返回有效的 1×1 主图标 SVG 代码")
+            val svg = parsed.svg1x1
+                ?: parsed.svg2x2
+                ?: throw IllegalStateException("AI 未返回有效的 1×1 主图标 SVG 代码")
 
-        if (targetMode == IconTargetMode.ART_PLUS) {
-            val dual = trySplitArtPlusDualSvg(svg)
-            if (dual != null) {
-                val dualBitmaps = runCatching {
-                    val bg704 = renderSvgToBitmap(context, dual.first, 704)
-                    val fg704 = renderSvgToBitmap(context, dual.second, 704)
-                    bg704 to fg704
-                }.getOrNull()
-                if (dualBitmaps != null) {
-                    val (bg704, fg704) = dualBitmaps
-                    if (hasVisibleOpaquePixels(fg704, minRatio = 0.004f) && hasVisibleOpaquePixels(bg704, minRatio = 0.20f)) {
-                        val updated = composer.composeFromCloudRedraw(
-                            aiBitmap = fg704,
-                            alreadyTransparentForeground = true,
-                            targetMode = IconTargetMode.ART_PLUS,
-                            baseBundle = baseBundle,
-                            config = styleConfig,
-                            artBgBitmap = bg704,
-                            multiRatioSlots = mergedSlots,
-                        )
-                        return CloudRedrawResult(
-                            bundle = updated,
-                            rawBitmap = fg704,
-                            transparentForeground = true,
-                            replyText = parsed.note,
-                            rawModelOutput = rawOutput,
-                            artBgBitmap = bg704,
-                            multiRatioSlots = mergedSlots,
-                        )
-                    } else {
-                        bg704.recycle()
-                        fg704.recycle()
+            if (targetMode == IconTargetMode.ART_PLUS) {
+                val dual = trySplitArtPlusDualSvg(svg)
+                if (dual != null) {
+                    var bg704: Bitmap? = null
+                    var fg704: Bitmap? = null
+                    try {
+                        bg704 = renderSvgToBitmap(context, dual.first, 704)
+                        fg704 = renderSvgToBitmap(context, dual.second, 704)
+                    } catch (ce: CancellationException) {
+                        bg704?.recycle()
+                        fg704?.recycle()
+                        throw ce
+                    } catch (_: Throwable) {
+                        bg704?.recycle()
+                        fg704?.recycle()
+                        currentCoroutineContext().ensureActive()
+                        bg704 = null
+                        fg704 = null
+                    }
+                    if (bg704 != null && fg704 != null) {
+                        if (hasVisibleOpaquePixels(fg704, minRatio = 0.004f) && hasVisibleOpaquePixels(bg704, minRatio = 0.20f)) {
+                            val updated = try {
+                                composer.composeFromCloudRedraw(
+                                    aiBitmap = fg704,
+                                    alreadyTransparentForeground = true,
+                                    targetMode = IconTargetMode.ART_PLUS,
+                                    baseBundle = null,
+                                    config = styleConfig,
+                                    artBgBitmap = bg704,
+                                    multiRatioSlots = mergedSlots,
+                                    includeLargeTiles = includeLargeTiles,
+                                )
+                            } catch (t: Throwable) {
+                                bg704.recycle()
+                                fg704.recycle()
+                                throw t
+                            }
+                            succeeded = true
+                            return CloudRedrawResult(
+                                bundle = updated,
+                                rawBitmap = fg704,
+                                transparentForeground = true,
+                                replyText = parsed.note,
+                                rawModelOutput = rawOutput,
+                                artBgBitmap = bg704,
+                                multiRatioSlots = mergedSlots,
+                            )
+                        } else {
+                            bg704.recycle()
+                            fg704.recycle()
+                        }
                     }
                 }
             }
-        }
 
-        val rendered704 = renderSvgToBitmap(context, svg, 704)
-        val transparentFg = targetMode != IconTargetMode.ART_PLUS
-        if (transparentFg && !hasVisibleOpaquePixels(rendered704, minRatio = 0.004f)) {
-            rendered704.recycle()
-            mergedSlots?.recycleUnkept()
-            throw IllegalStateException("模型生成的 SVG 前景为空白，请重试或切换更强的视觉/生图模型")
+            val rendered704 = renderSvgToBitmap(context, svg, 704)
+            val transparentFg = targetMode != IconTargetMode.ART_PLUS
+            if (!hasVisibleOpaquePixels(rendered704, minRatio = 0.004f)) {
+                rendered704.recycle()
+                throw IllegalStateException(
+                    if (transparentFg) {
+                        "模型生成的 SVG 前景为空白，请重试或切换更强的视觉/生图模型"
+                    } else {
+                        "模型生成的 SVG 前景路径为空或语法损坏，请重试或切换视觉/图像生成模型（如 Gemini / GPT-4o）"
+                    },
+                )
+            }
+            if (!transparentFg && isFlatSolidColorOnly(rendered704)) {
+                rendered704.recycle()
+                throw IllegalStateException("模型生成的 SVG 仅含纯色底板而无前景图形（路径语法可能损坏），请重试或切换视觉/生图模型")
+            }
+            val updated = try {
+                composer.composeFromCloudRedraw(
+                    aiBitmap = rendered704,
+                    alreadyTransparentForeground = transparentFg,
+                    targetMode = targetMode,
+                    baseBundle = null,
+                    config = styleConfig,
+                    multiRatioSlots = mergedSlots,
+                    includeLargeTiles = includeLargeTiles,
+                )
+            } catch (t: Throwable) {
+                rendered704.recycle()
+                throw t
+            }
+            succeeded = true
+            return CloudRedrawResult(
+                bundle = updated,
+                rawBitmap = rendered704,
+                transparentForeground = transparentFg,
+                replyText = parsed.note,
+                rawModelOutput = rawOutput,
+                multiRatioSlots = mergedSlots,
+            )
+        } finally {
+            if (!succeeded) {
+                newFg2x1?.recycle(); newBg2x1?.recycle()
+                newFg1x2?.recycle(); newBg1x2?.recycle()
+                newFg2x2?.recycle(); newBg2x2?.recycle()
+                mergedSlots?.recycleUnkept()
+            }
         }
-        if (!transparentFg && !hasVisibleOpaquePixels(rendered704, minRatio = 0.004f)) {
-            rendered704.recycle()
-            mergedSlots?.recycleUnkept()
-            throw IllegalStateException("模型生成的 SVG 前景路径为空或语法损坏，请重试或切换视觉/图像生成模型（如 Gemini / GPT-4o）")
-        }
-        if (!transparentFg && isFlatSolidColorOnly(rendered704)) {
-            rendered704.recycle()
-            mergedSlots?.recycleUnkept()
-            throw IllegalStateException("模型生成的 SVG 仅含纯色底板而无前景图形（路径语法可能损坏），请重试或切换视觉/生图模型")
-        }
-        val updated = composer.composeFromCloudRedraw(
-            aiBitmap = rendered704,
-            alreadyTransparentForeground = transparentFg,
-            targetMode = targetMode,
-            baseBundle = baseBundle,
-            config = styleConfig,
-            multiRatioSlots = mergedSlots,
-        )
-        return CloudRedrawResult(
-            bundle = updated,
-            rawBitmap = rendered704,
-            transparentForeground = transparentFg,
-            replyText = parsed.note,
-            rawModelOutput = rawOutput,
-            multiRatioSlots = mergedSlots,
-        )
     }
 
     private fun hideGroupInSvg(svg: String, groupTagRegex: Regex, groupId: String): String {
@@ -3412,15 +3878,12 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         return samples > 0 && diffCount < (samples * 0.005f)
     }
 
-    private val LEADING_JSON_NULLS_REGEX = Regex("""^(?:null\s*)+""")
+    internal val LEADING_JSON_NULLS_REGEX = Regex("""^(?:null\s*)+""")
     private val PAREN_MARKDOWN_CITATION_REGEX = Regex("""\(\s*\[[^\]]*]\([^)]*\)\s*\)""")
     private val INLINE_MARKDOWN_LINK_REGEX = Regex("""\[([^\]]+)]\((https?://[^)]*)\)""")
     private val TRAILING_BROKEN_CITATION_REGEX = Regex("""(?:\(\s*\[[^\n]*|\[[^\]]*]\(https?://[^\s)]*)$""")
     private val MULTI_SPACE_REGEX = Regex("""\s{2,}""")
-    private val ANDROID_SVG_UNSAFE_REGEX = Regex(
-        """<\s*(?:mask|text|tspan|filter|feDropShadow)\b|mask\s*=|paint-order|rgba\s*\(|hsla?\s*\(""",
-        RegexOption.IGNORE_CASE,
-    )
+    private val ANDROID_SVG_UNSAFE_REGEX = SafeBitmaps.SVG_NEEDS_CHROMIUM_REGEX
 
     internal fun cleanModelReplyNote(rawStripped: String, fallback: String): String {
         val noCitations = rawStripped
@@ -3548,6 +4011,30 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         }.getOrNull()
     }
 
+    internal suspend fun renderExternalSvgToBitmap(context: Context, svgCode: String, maxEdge: Int): Bitmap? {
+        if (svgCode.isBlank()) return null
+        val prefersChromium = ANDROID_SVG_UNSAFE_REGEX.containsMatchIn(svgCode)
+        if (!prefersChromium) {
+            val fastNative = withContext(Dispatchers.Default) {
+                SafeBitmaps.decodeSvgString(svgCode, maxEdge)
+            }
+            if (fastNative != null) return fastNative
+        }
+        val (targetW, targetH) = withContext(Dispatchers.Default) {
+            SafeBitmaps.computeSvgTargetSize(svgCode, maxEdge)
+        }
+        return runCatching {
+            renderSvgViaWebView(context, svgCode, targetW, targetH, requireAnyVisibleOnly = true)
+        }.getOrElse {
+            currentCoroutineContext().ensureActive()
+            if (prefersChromium) {
+                withContext(Dispatchers.Default) { SafeBitmaps.decodeSvgString(svgCode, maxEdge) }
+            } else {
+                null
+            }
+        }
+    }
+
     private suspend fun renderSvgToBitmap(context: Context, svgCode: String, sizePx: Int): Bitmap =
         renderSvgToRectBitmap(context, svgCode, sizePx, sizePx)
 
@@ -3571,7 +4058,13 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
         }
     }
 
-    private suspend fun renderSvgViaWebView(context: Context, svgCode: String, widthPx: Int, heightPx: Int): Bitmap =
+    private suspend fun renderSvgViaWebView(
+        context: Context,
+        svgCode: String,
+        widthPx: Int,
+        heightPx: Int,
+        requireAnyVisibleOnly: Boolean = false,
+    ): Bitmap =
         withTimeout(15_000L) {
             withContext(Dispatchers.Main) {
                 runCatching { WebView.enableSlowWholeDocumentDraw() }
@@ -3629,7 +4122,12 @@ ColorOS 壁纸动态着色引擎将 PNG/SVG 视为 **Alpha 透明度遮罩**（�
                             webView.draw(canvas)
                             bmp
                         }.onSuccess { bmp ->
-                            if (!hasVisibleOpaquePixels(bmp, minRatio = 0.001f)) {
+                            val hasVisible = if (requireAnyVisibleOnly) {
+                                SafeBitmaps.hasAnyVisiblePixels(bmp)
+                            } else {
+                                hasVisibleOpaquePixels(bmp, minRatio = 0.001f)
+                            }
+                            if (!hasVisible) {
                                 bmp.recycle()
                                 if (attempt < 3) mainHandler.postDelayed({ captureOrRetry(attempt + 1) }, 200L)
                                 else {

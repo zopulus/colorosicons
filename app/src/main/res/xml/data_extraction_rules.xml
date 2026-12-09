@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="monet_prefs.xml" />
+        <exclude domain="file" path="u2netp_v4_r591_atomic.onnx" />
+        <exclude domain="file" path="local_ai_clipseg" />
+        <exclude domain="file" path="generated_uxicons" />
+        <exclude domain="file" path="original_backups" />
+        <exclude domain="file" path="diagnostics" />
+        <exclude domain="file" path="apk_icon_caps_v2.tsv" />
+        <exclude domain="file" path="apps_snapshot_v5.tsv" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="u2netp_v4_r591_atomic.onnx" />
+        <exclude domain="file" path="local_ai_clipseg" />
+        <exclude domain="file" path="apk_icon_caps_v2.tsv" />
+        <exclude domain="file" path="apps_snapshot_v5.tsv" />
+    </device-transfer>
+</data-extraction-rules>

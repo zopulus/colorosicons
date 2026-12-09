@@ -10,7 +10,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -27,7 +26,6 @@ import java.nio.FloatBuffer
 import java.nio.IntBuffer
 import java.nio.LongBuffer
 import java.text.Normalizer
-import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 import kotlin.math.exp
 import kotlin.math.max
@@ -111,13 +109,7 @@ object LocalAiRedrawEngine {
     )
 
     private val downloadClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .retryOnConnectionFailure(true)
-            .build()
+        CloudAiRedrawEngine.newDownloadClient()
     }
 
     private val extensionMutex = Mutex()
@@ -125,6 +117,28 @@ object LocalAiRedrawEngine {
     private var textSession: OrtSession? = null
     private var visionSession: OrtSession? = null
     private var tokenizer: ClipBpeTokenizer? = null
+
+    private fun closeRuntimeLocked() {
+        runCatching { textSession?.close() }
+        runCatching { visionSession?.close() }
+        textSession = null
+        visionSession = null
+        tokenizer = null
+    }
+
+    /**
+     * Releases ~160+ MB of ONNX Runtime sessions (`text_model` + `vision_decoder`) and BPE tables
+     * when idle or when the hosting ViewModel is cleared, without blocking or racing active inference.
+     */
+    fun releaseRuntime() {
+        if (extensionMutex.tryLock()) {
+            try {
+                closeRuntimeLocked()
+            } finally {
+                extensionMutex.unlock()
+            }
+        }
+    }
 
     private fun extensionDir(context: Context): File =
         File(context.applicationContext.filesDir, EXT_DIR_NAME)
@@ -152,11 +166,7 @@ object LocalAiRedrawEngine {
     }
 
     suspend fun deleteExtension(context: Context) = extensionMutex.withLock {
-        runCatching { textSession?.close() }
-        runCatching { visionSession?.close() }
-        textSession = null
-        visionSession = null
-        tokenizer = null
+        closeRuntimeLocked()
         extensionDir(context).deleteRecursively()
         Unit
     }
@@ -217,11 +227,24 @@ object LocalAiRedrawEngine {
             coroutineContext.ensureActive()
             try {
                 val existingBytes = if (partFile.isFile) partFile.length() else 0L
+                if (existingBytes >= spec.minValidBytes && existingBytes == spec.expectedBytes) {
+                    if (finalFile.exists()) finalFile.delete()
+                    if (!partFile.renameTo(finalFile)) {
+                        partFile.copyTo(finalFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    onProgress(
+                        (completedBeforeFile + finalFile.length()).coerceAtMost(EXPECTED_TOTAL_BYTES),
+                        EXPECTED_TOTAL_BYTES,
+                        spec.displayLabel,
+                    )
+                    return
+                }
                 val url = "$mirror/${spec.remotePath}"
                 val reqBuilder = Request.Builder()
                     .url(url)
-                    .header("User-Agent", "CosIcons-Android/1.0")
-                if (existingBytes > 0L && existingBytes < spec.expectedBytes) {
+                    .header("User-Agent", "CosIcons-Android/1.2")
+                if (existingBytes > 0L) {
                     reqBuilder.header("Range", "bytes=$existingBytes-")
                 }
 
@@ -313,9 +336,9 @@ object LocalAiRedrawEngine {
         val dockBottom: Boolean,
         val dockLeft: Boolean,
         val dockRight: Boolean,
-        val forceCenter: Boolean,
         val forcePureWhiteFg: Boolean,
         val preserveOriginalColor: Boolean,
+        val tintFgWithBrandColor: Boolean,
         val customPlateColors: Pair<Int, Int>?,
         val monetSingleTier: Boolean,
         val monetThreeTier: Boolean,
@@ -358,9 +381,9 @@ object LocalAiRedrawEngine {
         var dockBottom = false
         var dockLeft = false
         var dockRight = false
-        var forceCenter = false
         var forcePureWhiteFg = false
         var preserveOriginalColor = false
+        var tintFgWithBrandColor = false
         var customPlateColors: Pair<Int, Int>? = null
         var monetSingleTier = false
         var monetThreeTier = false
@@ -417,8 +440,9 @@ object LocalAiRedrawEngine {
             ) {
                 keepUpperWordmarkOnly = true
                 stripTopText = false
-                forceCenter = true
                 dockBottom = false
+                dockLeft = false
+                dockRight = false
                 summaryTags.add("仅保留上部主字标")
             } else if (tl.contains("顶部文字") || tl.contains("上方文字") || tl.contains("顶部标题")) {
                 stripTopText = true
@@ -441,12 +465,20 @@ object LocalAiRedrawEngine {
                 summaryTags.add("剥离左下角标")
             }
             if (tl.contains("外框") || tl.contains("边框") || tl.contains("白边") || tl.contains("描边")) {
-                stripOuterRim = true
-                summaryTags.add("净化外圈边线")
+                if (tl.contains("保留外框") || tl.contains("保留边框")) {
+                    stripOuterRim = false
+                    summaryTags.remove("净化外圈边线")
+                } else {
+                    stripOuterRim = true
+                    summaryTags.add("净化外圈边线")
+                }
             }
             if (tl.contains("保留完整背景") || tl.contains("保留原背景") || tl.contains("不抠图")) {
                 keepFullPlate = true
                 summaryTags.add("保留完整原图底板")
+            } else if (tl.contains("去掉背景") || tl.contains("去除背景") || tl.contains("透明背景") || tl.contains("抠图") || tl.contains("抠出主体")) {
+                keepFullPlate = false
+                summaryTags.remove("保留完整原图底板")
             }
 
             PERCENT_REGEX.find(tl)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { pct ->
@@ -476,38 +508,50 @@ object LocalAiRedrawEngine {
                 dockBottom = true
                 dockLeft = false
                 dockRight = false
-                forceCenter = false
                 summaryTags.add("底部贴边对齐")
             }
             if (tl.contains("贴左") || tl.contains("靠左") || tl.contains("左对齐")) {
                 dockLeft = true
                 dockRight = false
                 dockBottom = false
-                forceCenter = false
                 summaryTags.add("左侧贴边对齐")
             }
             if (tl.contains("贴右") || tl.contains("靠右") || tl.contains("右对齐")) {
                 dockRight = true
                 dockLeft = false
                 dockBottom = false
-                forceCenter = false
                 summaryTags.add("右侧贴边对齐")
             }
             if (tl.contains("居中") || tl.contains("中心对齐")) {
-                forceCenter = true
                 dockBottom = false
                 dockLeft = false
                 dockRight = false
                 summaryTags.add("光学居中")
             }
 
-            if (tl.contains("纯白前景") || tl.contains("纯白主体") || tl.contains("白色主体") || tl.contains("转纯白") || tl.contains("变白")) {
+            val mentionsBgAsSourceColor =
+                tl.contains("用背景色") || tl.contains("用背景颜色") ||
+                    tl.contains("用原背景色") || tl.contains("用原背景颜色") ||
+                    tl.contains("换成背景色") || tl.contains("换成背景颜色") ||
+                    tl.contains("改成背景色") || tl.contains("改成背景颜色") ||
+                    tl.contains("使用背景色") || tl.contains("使用背景颜色") ||
+                    tl.contains("用品牌色") || tl.contains("换成品牌色") ||
+                    tl.contains("改成品牌色") || tl.contains("主体品牌色") ||
+                    tl.contains("前景品牌色") || tl.contains("主体用主色")
+            if (mentionsBgAsSourceColor) {
+                tintFgWithBrandColor = true
+                forcePureWhiteFg = false
+                preserveOriginalColor = false
+                summaryTags.add("主体着色为原背景品牌色")
+            } else if (tl.contains("纯白前景") || tl.contains("纯白主体") || tl.contains("白色主体") || tl.contains("转纯白") || tl.contains("变白")) {
                 forcePureWhiteFg = true
                 preserveOriginalColor = false
+                tintFgWithBrandColor = false
                 summaryTags.add("纯白高对比前景")
             } else if (tl.contains("保留原色") || tl.contains("原始颜色") || tl.contains("保留品牌原色") || tl.contains("不改色")) {
                 preserveOriginalColor = true
                 forcePureWhiteFg = false
+                tintFgWithBrandColor = false
                 summaryTags.add("保留原始色彩")
             }
 
@@ -561,9 +605,12 @@ object LocalAiRedrawEngine {
                 monetThreeTier = false
                 summaryTags.add("双层离散透明度")
             }
-            if (tl.contains("镂空") || tl.contains("反色") || tl.contains("反转")) {
-                monetInvertHollow = !monetInvertHollow
-                if (monetInvertHollow) summaryTags.add("内部细节镂空反色")
+            if (tl.contains("不镂空") || tl.contains("取消镂空") || tl.contains("取消反色") || tl.contains("不反色") || tl.contains("实心")) {
+                monetInvertHollow = false
+                summaryTags.remove("内部细节镂空反色")
+            } else if (tl.contains("镂空") || tl.contains("反色") || tl.contains("反转")) {
+                monetInvertHollow = true
+                summaryTags.add("内部细节镂空反色")
             }
             if (tl.contains("加粗") || tl.contains("粗一点")) {
                 strokeDeltaPx = (strokeDeltaPx + 2).coerceIn(-2, 4)
@@ -609,9 +656,9 @@ object LocalAiRedrawEngine {
             dockBottom = dockBottom,
             dockLeft = dockLeft,
             dockRight = dockRight,
-            forceCenter = forceCenter,
             forcePureWhiteFg = forcePureWhiteFg,
             preserveOriginalColor = preserveOriginalColor,
+            tintFgWithBrandColor = tintFgWithBrandColor,
             customPlateColors = customPlateColors,
             monetSingleTier = monetSingleTier,
             monetThreeTier = monetThreeTier,
@@ -635,19 +682,27 @@ object LocalAiRedrawEngine {
         history: List<AiHistoryTurn>,
         userInstruction: String,
         currentAttachments: List<CloudChatAttachment> = emptyList(),
-        baseBundle: GeneratedStudioBundle? = null,
         styleConfig: StudioStyleConfig,
+        includeLargeTiles: Boolean = true,
     ): CloudRedrawResult = withContext(Dispatchers.Default) {
         val state = inspectState(context)
         require(state.isReady) { "本地 AI 拓展尚未下载，请先前往「本地 AI 拓展」页面下载" }
 
         val intent = parseLocalIntent(history, userInstruction, targetMode)
 
-        // 1. Extract high-resolution icon source (or user-attached image if provided)
-        val attachedBmp = currentAttachments.firstOrNull { it.isImage && it.base64Data.isNotEmpty() }?.let { att ->
+        // 1. Extract high-resolution icon source (preferring current or most recent historical uploaded image)
+        val activeImageAtt = currentAttachments.lastOrNull { it.isImage && it.hasBinaryPayload() }
+            ?: history.asReversed().firstNotNullOfOrNull { turn ->
+                turn.attachments.lastOrNull { it.isImage && it.hasBinaryPayload() }
+            }
+        val attachedBmp = activeImageAtt?.let { att ->
             runCatching {
-                val bytes = Base64.decode(att.base64Data, Base64.DEFAULT)
-                SafeBitmaps.decodeByteArray(bytes, maxEdge = 1536)
+                val pf = att.payloadFile
+                if (pf != null && pf.isFile && pf.length() > 0L) {
+                    SafeBitmaps.decodeFile(pf, maxEdge = 1536)
+                } else {
+                    att.resolveRawBytes()?.let { SafeBitmaps.decodeByteArray(it, maxEdge = 1536) }
+                }
             }.getOrNull()
         }
 
@@ -668,10 +723,10 @@ object LocalAiRedrawEngine {
             val effectiveStyle = when (targetMode) {
                 IconTargetMode.DARK -> styleConfig.copy(
                     darkSafeRatio = effectiveRatio,
-                    tintPureWhiteForegroundWithBrand = if (intent.forcePureWhiteFg || intent.preserveOriginalColor) {
-                        false
-                    } else {
-                        styleConfig.tintPureWhiteForegroundWithBrand
+                    tintPureWhiteForegroundWithBrand = when {
+                        intent.tintFgWithBrandColor -> true
+                        intent.forcePureWhiteFg || intent.preserveOriginalColor -> false
+                        else -> styleConfig.tintPureWhiteForegroundWithBrand
                     },
                 )
                 IconTargetMode.ART_PLUS -> styleConfig.copy(artSafeRatio = effectiveRatio)
@@ -706,7 +761,7 @@ object LocalAiRedrawEngine {
 
             // Prepare baseline deterministic high-res icon layers via UnifiedIconComposer
             val baselinePrepared = if (rawLayers != null) {
-                composer.prepareLayers(rawLayers)
+                composer.prepareLayers(rawLayers, targetMode = targetMode)
             } else {
                 val syntheticPreview = Bitmap.createScaledBitmap(srcPlate342, 240, 240, true)
                 val synthLayers = RawIconLayers(
@@ -714,12 +769,10 @@ object LocalAiRedrawEngine {
                     bg432 = null,
                     full432 = null,
                     legacy432 = Bitmap.createScaledBitmap(srcPlate342, 432, 432, true),
-                    uxFg432 = null,
                     preview240 = syntheticPreview,
-                    isAdaptive = false,
                 )
                 try {
-                    composer.prepareLayers(synthLayers)
+                    composer.prepareLayers(synthLayers, targetMode = targetMode)
                 } finally {
                     synthLayers.legacy432?.recycle()
                     syntheticPreview.recycle()
@@ -738,11 +791,16 @@ object LocalAiRedrawEngine {
                     brandColor = baselinePrepared.brandColorOrNull,
                     intent = intent,
                     targetMode = targetMode,
+                    tintPureWhiteWithBrand = effectiveStyle.tintPureWhiteForegroundWithBrand,
                 )
 
                 val customArtBg704: Bitmap? = if (targetMode == IconTargetMode.ART_PLUS) {
                     val (topC, botC) = intent.customPlateColors
-                        ?: (baselinePrepared.plateTopColor to baselinePrepared.plateBotColor)
+                        ?: if (intent.tintFgWithBrandColor) {
+                            Color.rgb(250, 251, 253) to Color.rgb(241, 244, 249)
+                        } else {
+                            baselinePrepared.plateTopColor to baselinePrepared.plateBotColor
+                        }
                     buildGradientPlate(topC, botC, 704, 704)
                 } else {
                     null
@@ -752,9 +810,10 @@ object LocalAiRedrawEngine {
                     aiBitmap = refinedFg704,
                     alreadyTransparentForeground = true,
                     targetMode = targetMode,
-                    baseBundle = baseBundle,
+                    baseBundle = null,
                     config = effectiveStyle,
                     artBgBitmap = customArtBg704,
+                    includeLargeTiles = includeLargeTiles,
                 )
 
                 val summaryNote = "已通过本地分割模型与几何算法完成处理：${intent.appliedSummaryTags.joinToString(" · ")}"
@@ -786,6 +845,7 @@ object LocalAiRedrawEngine {
         brandColor: Int?,
         intent: LocalRedrawIntent,
         targetMode: IconTargetMode,
+        tintPureWhiteWithBrand: Boolean = true,
     ): Bitmap {
         val vp = 342
         val n = vp * vp
@@ -977,10 +1037,47 @@ object LocalAiRedrawEngine {
             }
 
             IconTargetMode.DARK -> {
+                var actY0 = vp
+                var actY1 = 0
+                var opCnt = 0
+                var whiteLikeCnt = 0
+                var darkFeatCnt = 0
+                for (i in 0 until n) {
+                    val a = morphedAlpha[i]
+                    if (a >= 12f) {
+                        val y = i / vp
+                        if (y < actY0) actY0 = y
+                        if (y > actY1) actY1 = y
+                    }
+                    if (a >= 180f) {
+                        opCnt++
+                        val ok = ColorMath.argbToOklch((0xFF shl 24) or outRgb[i])
+                        if (ok.l >= 0.85 && ok.c < 0.055) whiteLikeCnt++
+                        else if (ok.l < 0.48 && ok.c < 0.08) darkFeatCnt++
+                    }
+                }
+                val resolvedBrand = brandColor
+                    ?: plateTopColor.takeIf { ColorMath.argbToOklch(it).c >= 0.04 }
+                    ?: plateBotColor.takeIf { ColorMath.argbToOklch(it).c >= 0.04 }
+                val autoBrandTintWhite = tintPureWhiteWithBrand &&
+                    !intent.forcePureWhiteFg &&
+                    !intent.preserveOriginalColor &&
+                    resolvedBrand != null &&
+                    opCnt >= 30 &&
+                    whiteLikeCnt >= opCnt * 0.80f &&
+                    darkFeatCnt <= opCnt * 0.02f
+                val useBrandGradient = intent.tintFgWithBrandColor || autoBrandTintWhite
+                val (topBrand, botBrand) = ColorMath.harmonizeBrandForDarkBg(resolvedBrand ?: plateTopColor)
+                val ySpan = max(1, actY1 - actY0).toFloat()
+
                 for (i in 0 until n) {
                     val a = morphedAlpha[i].roundToInt().coerceIn(0, 255)
                     if (a == 0) continue
-                    if (intent.forcePureWhiteFg) {
+                    if (useBrandGradient) {
+                        val t = (((i / vp) - actY0).toFloat() / ySpan).coerceIn(0f, 1f)
+                        val c = blendColor(topBrand, botBrand, t)
+                        finalPx342[i] = (a shl 24) or (c and 0x00FFFFFF)
+                    } else if (intent.forcePureWhiteFg) {
                         finalPx342[i] = Color.argb(a, 246, 248, 252)
                     } else if (intent.preserveOriginalColor) {
                         val rgb = outRgb[i]
@@ -989,8 +1086,8 @@ object LocalAiRedrawEngine {
                         val origArgb = (a shl 24) or outRgb[i]
                         val ok = ColorMath.argbToOklch(origArgb)
                         finalPx342[i] = if (ok.l < 0.36 && ok.c < 0.06) {
-                            // Lift near-black strokes cleanly so they never vanish on #0F0F0F dark plate
-                            val liftColor = brandColor?.let { ColorMath.harmonizeBrandForDarkBg(it).first } ?: Color.rgb(238, 242, 248)
+                            // Lift near-black strokes cleanly so they never vanish on #151515 dark plate
+                            val liftColor = resolvedBrand?.let { ColorMath.harmonizeBrandForDarkBg(it).first } ?: Color.rgb(238, 242, 248)
                             (a shl 24) or (liftColor and 0x00FFFFFF)
                         } else {
                             ColorMath.harmonizeMultiColorPixel(origArgb, boostDimChromatic = true)
@@ -1000,10 +1097,29 @@ object LocalAiRedrawEngine {
             }
 
             IconTargetMode.ART_PLUS -> {
+                var actY0 = vp
+                var actY1 = 0
+                if (intent.tintFgWithBrandColor) {
+                    for (i in 0 until n) {
+                        if (morphedAlpha[i] >= 12f) {
+                            val y = i / vp
+                            if (y < actY0) actY0 = y
+                            if (y > actY1) actY1 = y
+                        }
+                    }
+                }
+                val artBrandTop = brandColor ?: plateTopColor
+                val artBrandBot = if (brandColor != null) blendColor(brandColor, Color.BLACK, 0.08f) else plateBotColor
+                val ySpan = max(1, actY1 - actY0).toFloat()
+
                 for (i in 0 until n) {
                     val a = morphedAlpha[i].roundToInt().coerceIn(0, 255)
                     if (a == 0) continue
-                    if (intent.forcePureWhiteFg) {
+                    if (intent.tintFgWithBrandColor) {
+                        val t = (((i / vp) - actY0).toFloat() / ySpan).coerceIn(0f, 1f)
+                        val c = blendColor(artBrandTop, artBrandBot, t)
+                        finalPx342[i] = (a shl 24) or (c and 0x00FFFFFF)
+                    } else if (intent.forcePureWhiteFg) {
                         finalPx342[i] = Color.argb(a, 255, 255, 255)
                     } else {
                         finalPx342[i] = (a shl 24) or outRgb[i]
@@ -1045,11 +1161,7 @@ object LocalAiRedrawEngine {
             intent.dockRight -> 704f - dw
             else -> (704f - dw) * 0.5f
         }
-        val dstTop = when {
-            intent.dockBottom -> 704f - dh
-            intent.forceCenter -> (704f - dh) * 0.5f
-            else -> (704f - dh) * 0.5f
-        }
+        val dstTop = if (intent.dockBottom) 704f - dh else (704f - dh) * 0.5f
         val clampSide = intent.dockLeft || intent.dockRight || intent.dockBottom
         UnifiedIconComposer.drawLanczos2Premultiplied(cropped, out704, dstLeft, dstTop, dw, dh, clampEdge = clampSide)
         cropped.recycle()
@@ -1241,59 +1353,59 @@ object LocalAiRedrawEngine {
             }
         }
 
-        fun runVisionProb352(cond: FloatArray): FloatArray {
-            pixelBuf.rewind()
-            val pixName = vSess.inputNames.firstOrNull { it.contains("pixel", ignoreCase = true) } ?: vSess.inputNames.first()
-            val condName = vSess.inputNames.firstOrNull { it.contains("cond", ignoreCase = true) }
-                ?: vSess.inputNames.last()
+        val pixName = vSess.inputNames.firstOrNull { it.contains("pixel", ignoreCase = true) } ?: vSess.inputNames.first()
+        val condName = vSess.inputNames.firstOrNull { it.contains("cond", ignoreCase = true) }
+            ?: vSess.inputNames.last()
 
-            OnnxTensor.createTensor(env, pixelBuf, longArrayOf(1L, 3L, modelSz.toLong(), modelSz.toLong())).use { pixTensor ->
+        return OnnxTensor.createTensor(env, pixelBuf, longArrayOf(1L, 3L, modelSz.toLong(), modelSz.toLong())).use { pixTensor ->
+            fun runVisionProb352(cond: FloatArray): FloatArray {
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(cond), longArrayOf(1L, cond.size.toLong())).use { condTensor ->
                     vSess.run(mapOf(pixName to pixTensor, condName to condTensor)).use { res ->
                         val outTensor = res.get(0) as OnnxTensor
                         val fb = outTensor.floatBuffer
                         fb.rewind()
-                        val logits = FloatArray(plane)
-                        fb.get(logits, 0, min(plane, fb.remaining()))
-                        return FloatArray(plane) { idx ->
-                            val x = logits[idx].coerceIn(-20f, 20f)
-                            1.0f / (1.0f + exp(-x))
+                        val probs = FloatArray(plane)
+                        fb.get(probs, 0, min(plane, fb.remaining()))
+                        for (idx in 0 until plane) {
+                            val x = probs[idx].coerceIn(-20f, 20f)
+                            probs[idx] = 1.0f / (1.0f + exp(-x))
                         }
+                        return probs
                     }
                 }
             }
-        }
 
-        val posMap352 = runVisionProb352(encodePromptCond(positivePrompt))
-        if (negativePrompts.isNotEmpty()) {
-            for (neg in negativePrompts) {
-                val negMap352 = runVisionProb352(encodePromptCond(neg))
-                for (i in 0 until plane) {
-                    posMap352[i] = (posMap352[i] - 0.72f * negMap352[i]).coerceIn(0f, 1f)
+            val posMap352 = runVisionProb352(encodePromptCond(positivePrompt))
+            if (negativePrompts.isNotEmpty()) {
+                for (neg in negativePrompts) {
+                    val negMap352 = runVisionProb352(encodePromptCond(neg))
+                    for (i in 0 until plane) {
+                        posMap352[i] = (posMap352[i] - 0.72f * negMap352[i]).coerceIn(0f, 1f)
+                    }
                 }
             }
-        }
 
-        // Bilinear resample 352x352 -> 342x342
-        val target = 342
-        val out = FloatArray(target * target)
-        val scale = (modelSz - 1).toFloat() / (target - 1).toFloat()
-        for (y in 0 until target) {
-            val sy = y * scale
-            val y0 = sy.toInt().coerceIn(0, modelSz - 1)
-            val y1 = min(modelSz - 1, y0 + 1)
-            val wy = sy - y0
-            for (x in 0 until target) {
-                val sx = x * scale
-                val x0 = sx.toInt().coerceIn(0, modelSz - 1)
-                val x1 = min(modelSz - 1, x0 + 1)
-                val wx = sx - x0
-                val top = posMap352[y0 * modelSz + x0] * (1f - wx) + posMap352[y0 * modelSz + x1] * wx
-                val bot = posMap352[y1 * modelSz + x0] * (1f - wx) + posMap352[y1 * modelSz + x1] * wx
-                out[y * target + x] = top * (1f - wy) + bot * wy
+            // Bilinear resample 352x352 -> 342x342
+            val target = 342
+            val out = FloatArray(target * target)
+            val scale = (modelSz - 1).toFloat() / (target - 1).toFloat()
+            for (y in 0 until target) {
+                val sy = y * scale
+                val y0 = sy.toInt().coerceIn(0, modelSz - 1)
+                val y1 = min(modelSz - 1, y0 + 1)
+                val wy = sy - y0
+                for (x in 0 until target) {
+                    val sx = x * scale
+                    val x0 = sx.toInt().coerceIn(0, modelSz - 1)
+                    val x1 = min(modelSz - 1, x0 + 1)
+                    val wx = sx - x0
+                    val top = posMap352[y0 * modelSz + x0] * (1f - wx) + posMap352[y0 * modelSz + x1] * wx
+                    val bot = posMap352[y1 * modelSz + x0] * (1f - wx) + posMap352[y1 * modelSz + x1] * wx
+                    out[y * target + x] = top * (1f - wy) + bot * wy
+                }
             }
+            out
         }
-        return out
     }
 
     // =========================================================================
@@ -1428,7 +1540,6 @@ object LocalAiRedrawEngine {
             val pixels: IntArray,
             val minY: Int,
             val maxY: Int,
-            val spanW: Int,
             val spanH: Int,
             val cy: Float,
         )
@@ -1439,8 +1550,6 @@ object LocalAiRedrawEngine {
             var head = 0
             var tail = 0
             queue[tail++] = i
-            var minX = vp
-            var maxX = 0
             var minY = vp
             var maxY = 0
             var sumY = 0L
@@ -1448,8 +1557,6 @@ object LocalAiRedrawEngine {
                 val cur = queue[head++]
                 val cy = cur / vp
                 val cx = cur % vp
-                if (cx < minX) minX = cx
-                if (cx > maxX) maxX = cx
                 if (cy < minY) minY = cy
                 if (cy > maxY) maxY = cy
                 sumY += cy
@@ -1474,7 +1581,6 @@ object LocalAiRedrawEngine {
                     pixels = pts,
                     minY = minY,
                     maxY = maxY,
-                    spanW = maxX - minX + 1,
                     spanH = maxY - minY + 1,
                     cy = sumY.toFloat() / tail.toFloat(),
                 ),

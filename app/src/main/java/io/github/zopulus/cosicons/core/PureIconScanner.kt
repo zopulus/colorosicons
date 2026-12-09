@@ -1,5 +1,6 @@
 package io.github.zopulus.cosicons.core
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -33,6 +34,7 @@ data class AppIconEntry(
     val hasUxMonochrome: Boolean,
     val hasUxDark: Boolean,
     val hasUxArtPlus: Boolean,
+    val isOfficialSystemApp: Boolean = false,
 ) {
     fun hasOfficialFor(mode: IconTargetMode): Boolean = when (mode) {
         IconTargetMode.DARK -> hasOfficialDark
@@ -52,7 +54,6 @@ data class RawIconLayers(
     val bg432: Bitmap? = null,
     val full432: Bitmap?,
     val legacy432: Bitmap?,
-    val uxFg432: Bitmap? = null,
     val romRecNight240: Bitmap? = null,
     val romNsd240: Bitmap? = null,
     val romRecFg240: Bitmap? = null,
@@ -61,14 +62,12 @@ data class RawIconLayers(
     val nativeDark240: Bitmap? = null,
     val nativeMonochrome240: Bitmap? = null,
     val preview240: Bitmap,
-    val isAdaptive: Boolean = fg432 != null || full432 != null,
 ) {
     fun recycleNonPreviewLayers() {
         fg432?.let { if (!it.isRecycled) it.recycle() }
         bg432?.let { if (!it.isRecycled) it.recycle() }
         full432?.let { if (!it.isRecycled) it.recycle() }
         legacy432?.let { if (!it.isRecycled) it.recycle() }
-        uxFg432?.let { if (!it.isRecycled) it.recycle() }
         romRecNight240?.let { if (!it.isRecycled) it.recycle() }
         romNsd240?.let { if (!it.isRecycled) it.recycle() }
         romRecFg240?.let { if (!it.isRecycled) it.recycle() }
@@ -86,14 +85,16 @@ data class RawIconLayers(
 
 object PureIconScanner {
 
+    const val PKG_PHONE_MANAGER_SHELL = "com.oplus.phonemanagerlite"
+    const val PKG_PHONE_MANAGER_TARGET = "com.coloros.phonemanager"
+
+    private const val LAUNCHER_PKG = "com.android.launcher"
     private const val CANVAS_SIZE = 432 // 108dp @ xxxhdpi (4x)
     private const val CAPS_CACHE_FILE = "apk_icon_caps_v2.tsv"
-    private const val LEGACY_CAPS_CACHE_FILE = "apk_icon_caps_v1.tsv"
-    private const val SNAPSHOT_CACHE_FILE = "apps_snapshot_v5.tsv"
+    private const val SNAPSHOT_CACHE_FILE = "apps_snapshot_v7.tsv"
+    private const val LEGACY_SNAPSHOT_V6_FILE = "apps_snapshot_v6.tsv"
+    private const val LEGACY_SNAPSHOT_V5_FILE = "apps_snapshot_v5.tsv"
     private const val LEGACY_SNAPSHOT_V4_FILE = "apps_snapshot_v4.tsv"
-    private const val LEGACY_SNAPSHOT_V3_FILE = "apps_snapshot_v3.tsv"
-    private const val LEGACY_SNAPSHOT_V2_FILE = "apps_snapshot_v2.tsv"
-    private const val LEGACY_SNAPSHOT_CACHE_FILE = "apps_snapshot_v1.tsv"
     private val MAJOR_VERSION_REGEX = Regex("""(\d+)""")
 
     private data class CachedApkCaps(
@@ -109,10 +110,93 @@ object PureIconScanner {
     private val capsMemCache = ConcurrentHashMap<String, CachedApkCaps>()
     @Volatile
     private var capsDiskLoaded = false
+    @Volatile
+    private var legacySnapshotsCleaned = false
+
+    private data class LauncherHiddenRules(
+        val packages: Set<String>,
+        val components: Set<ComponentName>,
+    )
+
+    private val FALLBACK_LAUNCHER_HIDDEN_PACKAGES = setOf(
+        "com.android.documentsui",
+        "com.google.android.documentsui",
+        "com.oplus.screenrecorder",
+        "com.coloros.flashnote",
+        "com.adobe.flashplayer",
+        "com.oppo.keyboard",
+        "com.oppo.video",
+    )
+
+    private val FALLBACK_LAUNCHER_HIDDEN_COMPONENTS = setOf(
+        ComponentName(
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.googlequicksearchbox.VoiceSearchActivity",
+        ),
+    )
+
+    @Volatile
+    private var cachedLauncherHiddenRules: LauncherHiddenRules? = null
+
+    /**
+     * Mirrors ColorOS `com.android.launcher3.OplusAppFilter.initDefaultHiddenApps`:
+     * reads `R.array.hide_app_packagename`, `R.array.force_exluded_packages`,
+     * `R.array.hide_components`, and `R.array.filtered_components` directly from
+     * `com.android.launcher` (with static fallback) so system-hidden entries such as
+     * AOSP `DocumentsUI` (`com.android.documentsui`) do not pollute the app list.
+     */
+    private fun resolveLauncherHiddenRules(pm: PackageManager): LauncherHiddenRules {
+        cachedLauncherHiddenRules?.let { return it }
+        val pkgs = LinkedHashSet<String>(FALLBACK_LAUNCHER_HIDDEN_PACKAGES)
+        val comps = LinkedHashSet<ComponentName>(FALLBACK_LAUNCHER_HIDDEN_COMPONENTS)
+        val launcherRes = runCatching { pm.getResourcesForApplication(LAUNCHER_PKG) }.getOrNull()
+        if (launcherRes != null) {
+            val pkgArrayNames = arrayOf(
+                "hide_app_packagename",
+                "force_exluded_packages",
+                "force_excluded_packages",
+            )
+            for (arrName in pkgArrayNames) {
+                val id = runCatching { launcherRes.getIdentifier(arrName, "array", LAUNCHER_PKG) }.getOrDefault(0)
+                if (id != 0) {
+                    runCatching { launcherRes.getStringArray(id) }.getOrNull()?.forEach { raw ->
+                        val trimmed = raw.trim()
+                        if (trimmed.isNotEmpty()) pkgs.add(trimmed)
+                    }
+                }
+            }
+            val compArrayNames = arrayOf(
+                "hide_components",
+                "filtered_components",
+            )
+            for (arrName in compArrayNames) {
+                val id = runCatching { launcherRes.getIdentifier(arrName, "array", LAUNCHER_PKG) }.getOrDefault(0)
+                if (id != 0) {
+                    runCatching { launcherRes.getStringArray(id) }.getOrNull()?.forEach { raw ->
+                        val trimmed = raw.trim()
+                        val slash = trimmed.indexOf('/')
+                        if (slash > 0 && slash < trimmed.lastIndex) {
+                            val cPkg = trimmed.substring(0, slash).trim()
+                            val cCls = trimmed.substring(slash + 1).trim()
+                            if (cPkg.isNotEmpty() && cCls.isNotEmpty()) {
+                                comps.add(ComponentName(cPkg, cCls))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return LauncherHiddenRules(pkgs, comps).also {
+            if (launcherRes != null) {
+                cachedLauncherHiddenRules = it
+            }
+        }
+    }
 
     private val OPPO_OFFICIAL_PREFIXES = listOf(
         "com.oplus.",
         "andes.oplus.",
+        "com.opluskgd.",
         "com.coloros.",
         "com.heytap.",
         "com.finshell.",
@@ -124,9 +208,12 @@ object PureIconScanner {
         "com.nearme.",
         "com.realme.",
         "com.realmestore.",
+        "com.realmecomm.",
+        "com.redteamobile.",
     )
 
     private val COLOROS_BUILTIN_ROM_PACKAGES = setOf(
+        "com.android.bluetooth",
         "com.android.contacts",
         "com.android.mms",
         "com.android.settings",
@@ -142,11 +229,14 @@ object PureIconScanner {
         "com.android.fileexplorer",
         "com.android.browser",
         "com.android.email",
+        "com.android.fmradio",
+        "com.caf.fmradio",
     )
 
     /**
      * Identifies OPPO / OnePlus / Realme / ColorOS official first-party & ROM system apps
-     * (including user-uninstallable ColorOS preloads in /data/app such as 日历, 计算器, 翻译, 钱包, 手机管家, 文档),
+     * (including user-uninstallable ColorOS preloads in /data/app such as 日历, 计算器, 翻译, 钱包, 手机管家, 文档,
+     * as well as preinstalled ROM system Dialer/Contacts on Global/EX01 ColorOS),
      * while preserving third-party apps (such as com.android.bankabc 中国农业银行, Chrome, Play Store, etc.).
      */
     fun isOppoOfficialApp(pkg: String, appInfo: ApplicationInfo?): Boolean {
@@ -158,6 +248,12 @@ object PureIconScanner {
             return true
         }
         if (appInfo != null) {
+            if ((low == "com.google.android.dialer" || low == "com.google.android.contacts") &&
+                (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                RootDeployer.findRomPresetUxDir(low) != null
+            ) {
+                return true
+            }
             val src = appInfo.sourceDir.orEmpty()
             val isGoogle = low.startsWith("com.google.") || low == "com.android.vending" || low.startsWith("com.android.chrome")
             if (!isGoogle) {
@@ -199,10 +295,14 @@ object PureIconScanner {
         }.getOrDefault("")
         if (reflected.isNotEmpty()) return reflected
         return runCatching {
-            val proc = ProcessBuilder("getprop", key).start()
-            val out = proc.inputStream.bufferedReader().readText().trim()
-            proc.waitFor()
-            out
+            val proc = ProcessBuilder("getprop", key).redirectErrorStream(true).start()
+            try {
+                val out = proc.inputStream.bufferedReader().use { it.readText().trim() }
+                proc.waitFor()
+                out
+            } finally {
+                proc.destroy()
+            }
         }.getOrDefault("")
     }
 
@@ -214,9 +314,6 @@ object PureIconScanner {
         ).firstOrNull { it.isNotBlank() }.orEmpty()
         MAJOR_VERSION_REGEX.find(rawVer)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
     }
-
-    val isColorOs17: Boolean
-        get() = colorOsMajorVersion == 17
 
     val isSupportedRootColorOs: Boolean
         get() = colorOsMajorVersion >= 15
@@ -274,7 +371,6 @@ object PureIconScanner {
         synchronized(capsMemCache) {
             if (capsDiskLoaded) return
             runCatching {
-                File(context.filesDir, LEGACY_CAPS_CACHE_FILE).delete()
                 val file = File(context.filesDir, CAPS_CACHE_FILE)
                 if (file.isFile) {
                     file.forEachLine(Charsets.UTF_8) { line ->
@@ -323,10 +419,14 @@ object PureIconScanner {
         val file = File(context.filesDir, SNAPSHOT_CACHE_FILE)
         if (!file.isFile) return emptyList()
         return runCatching {
+            val hiddenPkgs = resolveLauncherHiddenRules(context.packageManager).packages
             val out = ArrayList<AppIconEntry>(128)
             file.forEachLine(Charsets.UTF_8) { line ->
                 val p = line.split('\t')
-                if (p.size >= 10 && RootDeployer.isUserIconPackage(p[0], context.packageName)) {
+                if (p.size >= 11 &&
+                    RootDeployer.isUserIconPackage(p[0], context.packageName) &&
+                    !hiddenPkgs.contains(p[0])
+                ) {
                     out.add(
                         AppIconEntry(
                             packageName = p[0],
@@ -339,6 +439,7 @@ object PureIconScanner {
                             hasUxMonochrome = p[7] == "1",
                             hasUxDark = p[8] == "1",
                             hasUxArtPlus = p[9] == "1",
+                            isOfficialSystemApp = p[10] == "1",
                         ),
                     )
                 }
@@ -349,11 +450,13 @@ object PureIconScanner {
 
     private fun persistAppSnapshot(context: Context, entries: List<AppIconEntry>) {
         runCatching {
-            File(context.filesDir, LEGACY_SNAPSHOT_CACHE_FILE).delete()
-            File(context.filesDir, LEGACY_SNAPSHOT_V2_FILE).delete()
-            File(context.filesDir, LEGACY_SNAPSHOT_V3_FILE).delete()
-            File(context.filesDir, LEGACY_SNAPSHOT_V4_FILE).delete()
-            val sb = StringBuilder(entries.size * 76)
+            if (!legacySnapshotsCleaned) {
+                File(context.filesDir, LEGACY_SNAPSHOT_V4_FILE).delete()
+                File(context.filesDir, LEGACY_SNAPSHOT_V5_FILE).delete()
+                File(context.filesDir, LEGACY_SNAPSHOT_V6_FILE).delete()
+                legacySnapshotsCleaned = true
+            }
+            val sb = StringBuilder(entries.size * 80)
             for (e in entries) {
                 sb.append(e.packageName).append('\t')
                     .append(e.label.replace('\t', ' ').replace('\n', ' ')).append('\t')
@@ -364,7 +467,8 @@ object PureIconScanner {
                     .append(if (e.hasOfficialArtPlus) '1' else '0').append('\t')
                     .append(if (e.hasUxMonochrome) '1' else '0').append('\t')
                     .append(if (e.hasUxDark) '1' else '0').append('\t')
-                    .append(if (e.hasUxArtPlus) '1' else '0').append('\n')
+                    .append(if (e.hasUxArtPlus) '1' else '0').append('\t')
+                    .append(if (e.isOfficialSystemApp) '1' else '0').append('\n')
             }
             File(context.filesDir, SNAPSHOT_CACHE_FILE).writeText(sb.toString(), Charsets.UTF_8)
         }
@@ -463,6 +567,74 @@ object PureIconScanner {
         return hasMono to false
     }
 
+    /**
+     * Mirrors ColorOS `android.app.OplusUXIconLoadHelper.resolveIconPackageAlias`:
+     * on ColorOS CN ROMs, the desktop launcher shell for 手机管家 is `com.oplus.phonemanagerlite`,
+     * while `OplusUXIconLoadHelper` redirects its `uxicons` and icon resource lookup to
+     * `com.coloros.phonemanager` whenever `com.coloros.phonemanager` is installed.
+     */
+    fun resolveUxIconTargetPackage(pm: PackageManager, pkg: String): String {
+        if (pkg == PKG_PHONE_MANAGER_SHELL) {
+            val targetInstalled = runCatching { pm.getApplicationInfo(PKG_PHONE_MANAGER_TARGET, 0) }.isSuccess
+            if (targetInstalled) return PKG_PHONE_MANAGER_TARGET
+        }
+        return pkg
+    }
+
+    fun isPhoneManagerTargetHiddenBehindShell(pm: PackageManager): Boolean {
+        val targetIntent = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setPackage(PKG_PHONE_MANAGER_TARGET)
+        val targetHasLauncher = runCatching { pm.queryIntentActivities(targetIntent, 0).isNotEmpty() }.getOrDefault(false)
+        if (targetHasLauncher) return false
+        val shellIntent = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setPackage(PKG_PHONE_MANAGER_SHELL)
+        return runCatching { pm.queryIntentActivities(shellIntent, 0).isNotEmpty() }.getOrDefault(false)
+    }
+
+    /**
+     * Maps disk/uxicons alias package `com.coloros.phonemanager` back to the visible launcher
+     * package `com.oplus.phonemanagerlite` on ColorOS CN ROMs where only the shell exposes a
+     * `CATEGORY_LAUNCHER` entry.
+     */
+    fun normalizeUiLauncherPackage(pm: PackageManager, rawPkg: String): String {
+        if (rawPkg == PKG_PHONE_MANAGER_TARGET && isPhoneManagerTargetHiddenBehindShell(pm)) {
+            return PKG_PHONE_MANAGER_SHELL
+        }
+        return rawPkg
+    }
+
+    fun resolvePhoneManagerAliasActivityName(actName: String): String = when {
+        actName == PKG_PHONE_MANAGER_SHELL -> PKG_PHONE_MANAGER_TARGET
+        actName.startsWith("$PKG_PHONE_MANAGER_SHELL.") ->
+            PKG_PHONE_MANAGER_TARGET + actName.substring(PKG_PHONE_MANAGER_SHELL.length)
+        else -> actName
+    }
+
+    private fun resolveAliasedActivityInfo(pm: PackageManager, ai: ActivityInfo): ActivityInfo {
+        if (ai.packageName != PKG_PHONE_MANAGER_SHELL) return ai
+        val rawName = ai.name.orEmpty()
+        if (rawName.isNotEmpty()) {
+            val mappedName = resolvePhoneManagerAliasActivityName(rawName)
+            val mappedAi = runCatching {
+                pm.getActivityInfo(ComponentName(PKG_PHONE_MANAGER_TARGET, mappedName), 0)
+            }.getOrNull()
+            if (mappedAi != null && hasValidLauncherIcon(mappedAi)) {
+                return mappedAi
+            }
+        }
+        val targetAppInfo = runCatching { pm.getApplicationInfo(PKG_PHONE_MANAGER_TARGET, 0) }.getOrNull()
+        if (targetAppInfo != null && targetAppInfo.icon != 0) {
+            return ActivityInfo(ai).apply {
+                packageName = PKG_PHONE_MANAGER_TARGET
+                applicationInfo = targetAppInfo
+                icon = 0
+            }
+        }
+        return ai
+    }
+
     private fun buildAppIconEntry(
         pm: PackageManager,
         pkg: String,
@@ -471,10 +643,23 @@ object PureIconScanner {
         localeTag: String,
     ): Pair<AppIconEntry, Boolean> {
         val ai = ri.activityInfo
+        val uxPkg = resolveUxIconTargetPackage(pm, pkg)
+        val effectiveAi = resolveAliasedActivityInfo(pm, ai)
         val actName = ai?.name.orEmpty()
-        val pkgInfo = runCatching { pm.getPackageInfo(pkg, 0) }.getOrNull()
+        val actStamp = if (uxPkg != pkg) "$actName@$uxPkg" else actName
+        val pkgInfo = runCatching { pm.getPackageInfo(uxPkg, 0) }.getOrNull()
+            ?: runCatching { pm.getPackageInfo(pkg, 0) }.getOrNull()
         val updateTime = pkgInfo?.lastUpdateTime ?: -1L
         val verCode = pkgInfo?.longVersionCode ?: -1L
+
+        val hasOffMono = uxState.officialMonoPackages.contains(pkg) || uxState.officialMonoPackages.contains(uxPkg)
+        val hasOffDark = uxState.officialDarkPackages.contains(pkg) || uxState.officialDarkPackages.contains(uxPkg)
+        val hasOffArt = uxState.officialArtPlusPackages.contains(pkg) || uxState.officialArtPlusPackages.contains(uxPkg)
+        val hasUxMono = uxState.uxMonoPackages.contains(pkg) || uxState.uxMonoPackages.contains(uxPkg)
+        val hasUxDark = uxState.uxDarkPackages.contains(pkg) || uxState.uxDarkPackages.contains(uxPkg)
+        val hasUxArt = uxState.uxArtPlusPackages.contains(pkg) || uxState.uxArtPlusPackages.contains(uxPkg)
+        val isOfficialSys = isOppoOfficialApp(pkg, ai?.applicationInfo) ||
+            (uxPkg != pkg && isOppoOfficialApp(uxPkg, effectiveAi.applicationInfo))
 
         val cached = capsMemCache[pkg]
         if (cached != null &&
@@ -482,19 +667,20 @@ object PureIconScanner {
             cached.lastUpdateTime == updateTime &&
             cached.versionCode == verCode &&
             cached.localeTag == localeTag &&
-            cached.activityName == actName
+            cached.activityName == actStamp
         ) {
             return AppIconEntry(
                 packageName = pkg,
                 label = cached.label,
                 hasNativeMonochrome = cached.hasNativeMonochrome,
                 hasBuiltInDark = cached.hasBuiltInDark,
-                hasOfficialMonochrome = uxState.officialMonoPackages.contains(pkg),
-                hasOfficialDark = uxState.officialDarkPackages.contains(pkg),
-                hasOfficialArtPlus = uxState.officialArtPlusPackages.contains(pkg),
-                hasUxMonochrome = uxState.uxMonoPackages.contains(pkg),
-                hasUxDark = uxState.uxDarkPackages.contains(pkg),
-                hasUxArtPlus = uxState.uxArtPlusPackages.contains(pkg),
+                hasOfficialMonochrome = hasOffMono,
+                hasOfficialDark = hasOffDark,
+                hasOfficialArtPlus = hasOffArt,
+                hasUxMonochrome = hasUxMono,
+                hasUxDark = hasUxDark,
+                hasUxArtPlus = hasUxArt,
+                isOfficialSystemApp = isOfficialSys,
             ) to false
         }
 
@@ -503,13 +689,13 @@ object PureIconScanner {
             ?: runCatching { ai.applicationInfo?.let { pm.getApplicationLabel(it).toString().trim() } }.getOrNull()
             ?: pkg
 
-        val (hasNativeMono, hasNativeDark) = inspectUncachedApkCapabilities(pm, ai)
+        val (hasNativeMono, hasNativeDark) = inspectUncachedApkCapabilities(pm, effectiveAi)
         if (updateTime > 0L) {
             capsMemCache[pkg] = CachedApkCaps(
                 lastUpdateTime = updateTime,
                 versionCode = verCode,
                 localeTag = localeTag,
-                activityName = actName,
+                activityName = actStamp,
                 label = label,
                 hasNativeMonochrome = hasNativeMono,
                 hasBuiltInDark = hasNativeDark,
@@ -521,12 +707,13 @@ object PureIconScanner {
             label = label,
             hasNativeMonochrome = hasNativeMono,
             hasBuiltInDark = hasNativeDark,
-            hasOfficialMonochrome = uxState.officialMonoPackages.contains(pkg),
-            hasOfficialDark = uxState.officialDarkPackages.contains(pkg),
-            hasOfficialArtPlus = uxState.officialArtPlusPackages.contains(pkg),
-            hasUxMonochrome = uxState.uxMonoPackages.contains(pkg),
-            hasUxDark = uxState.uxDarkPackages.contains(pkg),
-            hasUxArtPlus = uxState.uxArtPlusPackages.contains(pkg),
+            hasOfficialMonochrome = hasOffMono,
+            hasOfficialDark = hasOffDark,
+            hasOfficialArtPlus = hasOffArt,
+            hasUxMonochrome = hasUxMono,
+            hasUxDark = hasUxDark,
+            hasUxArtPlus = hasUxArt,
+            isOfficialSystemApp = isOfficialSys,
         ) to true
     }
 
@@ -544,14 +731,22 @@ object PureIconScanner {
                 .setPackage(pkg)
             val resolved = pm.queryIntentActivities(intent, 0)
             if (resolved.isEmpty()) return@runCatching emptyList()
-            val out = LinkedHashSet<String>(resolved.size)
+            val uxPkg = resolveUxIconTargetPackage(pm, pkg)
+            val out = LinkedHashSet<String>(resolved.size * 2)
             for (ri in resolved) {
                 val ai = ri.activityInfo ?: continue
-                val appIcon = ai.applicationInfo?.icon ?: 0
-                val actIcon = ai.icon
+                val effectiveAi = resolveAliasedActivityInfo(pm, ai)
+                val appIcon = effectiveAi.applicationInfo?.icon ?: 0
+                val actIcon = effectiveAi.icon
                 val actName = ai.name?.trim().orEmpty()
                 if (actIcon != 0 && actIcon != appIcon && RootDeployer.isSafeActivityPrefix(actName)) {
                     out.add("${actName}_")
+                    if (uxPkg != pkg) {
+                        val mappedAct = resolvePhoneManagerAliasActivityName(actName)
+                        if (RootDeployer.isSafeActivityPrefix(mappedAct)) {
+                            out.add("${mappedAct}_")
+                        }
+                    }
                 }
             }
             out.toList()
@@ -570,6 +765,7 @@ object PureIconScanner {
     ): List<AppIconEntry> {
         ensureCapsLoadedFromDisk(context)
         val pm = context.packageManager
+        val hiddenRules = resolveLauncherHiddenRules(pm)
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolved: List<ResolveInfo> = runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
 
@@ -578,9 +774,11 @@ object PureIconScanner {
             val ai = ri.activityInfo ?: continue
             val pkg = ai.packageName ?: continue
             if (pkg == context.packageName ||
-                pkg == "io.github.zopulus.colorosmonet" ||
-                pkg == "com.android.launcher"
+                pkg == LAUNCHER_PKG ||
+                hiddenRules.packages.contains(pkg)
             ) continue
+            val actName = ai.name.orEmpty()
+            if (actName.isNotEmpty() && hiddenRules.components.contains(ComponentName(pkg, actName))) continue
             if (!hasValidLauncherIcon(ai)) continue
             if (!byPkg.containsKey(pkg)) {
                 byPkg[pkg] = ri
@@ -615,7 +813,9 @@ object PureIconScanner {
             .addCategory(Intent.CATEGORY_LAUNCHER)
             .setPackage(packageName)
         val ri = runCatching { pm.queryIntentActivities(intent, 0).firstOrNull() }.getOrNull() ?: return null
-        val ai = ri.activityInfo ?: return null
+        val rawAi = ri.activityInfo ?: return null
+        val uxPkg = resolveUxIconTargetPackage(pm, packageName)
+        val ai = resolveAliasedActivityInfo(pm, rawAi)
         val appInfo = ai.applicationInfo
         val iconRes = if (ai.iconResource != 0) ai.iconResource else (appInfo?.icon ?: 0)
 
@@ -645,12 +845,12 @@ object PureIconScanner {
 
             val inRootMode = context.getSharedPreferences("monet_prefs", Context.MODE_PRIVATE)
                 .getString("work_mode", WorkMode.NORMAL.name) == WorkMode.ROOT.name
-            val isOfficialApp = isOppoOfficialApp(packageName, appInfo)
-            val useOfficialNativePassthrough = keepLayers && (!inRootMode || isOfficialApp)
+            val useOfficialNativePassthrough = keepLayers && !inRootMode
 
             if (useOfficialNativePassthrough) {
                 ensureCapsLoadedFromDisk(context)
                 val romDir = RootDeployer.findRomPresetUxDir(packageName)
+                    ?: if (uxPkg != packageName) RootDeployer.findRomPresetUxDir(uxPkg) else null
                 if (romDir != null && romDir.isDirectory) {
                     val prefixes = getCustomIconActivityPrefixes(context, packageName)
                     romRecNight240 = findRomPresetPng(romDir, "rec_night.png", prefixes)?.let(::decodeScaled240)
@@ -682,24 +882,6 @@ object PureIconScanner {
                         nativeDark240 = extractNativeNightIcon240(appInfo, iconRes)
                     }
                 }
-                if (!inRootMode && CompanionIconPackBuilder.isDynamicCalendarPackage(packageName)) {
-                    val today = java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_MONTH).coerceIn(1, 31)
-                    if (romRecNight240 == null && romNsd240 == null && nativeDark240 == null) {
-                        nativeDark240 = CompanionIconPackBuilder.renderDynamicCalendarColor240(today, nightMode = true)
-                    }
-                    if (romRecFg240 == null) {
-                        romRecFg240 = CompanionIconPackBuilder.renderDynamicCalendarColor240(today, nightMode = false)
-                    }
-                    if (romMonochrome240 == null && nativeMonochrome240 == null) {
-                        val calAlpha240 = CompanionIconPackBuilder.renderDynamicCalendarMonetAlpha240(today)
-                        val vp190 = Bitmap.createScaledBitmap(calAlpha240, 190, 190, true)
-                        if (vp190 !== calAlpha240) calAlpha240.recycle()
-                        nativeMonochrome240 = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888).also { out ->
-                            Canvas(out).drawBitmap(vp190, 25f, 25f, null)
-                        }
-                        vp190.recycle()
-                    }
-                }
             }
 
             if (raw is AdaptiveIconDrawable) {
@@ -709,7 +891,24 @@ object PureIconScanner {
                 val flags = appInfo?.flags ?: 0
                 val isSys = (flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
                     (flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
-                val fgBmp = if (keepLayers || (isSys && inRootMode)) fgDrawable?.let { renderDrawable(it, CANVAS_SIZE) } else null
+                if (!keepLayers && !(inRootMode && isSys)) {
+                    val preview = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888)
+                    val pc = Canvas(preview)
+                    val vpScale = 240f / 342f
+                    pc.scale(vpScale, vpScale)
+                    pc.translate(-45f, -45f)
+                    SafeBitmaps.drawDrawable(pc, bgDrawable, 0, 0, CANVAS_SIZE, CANVAS_SIZE)
+                    SafeBitmaps.drawDrawable(pc, fgDrawable, 0, 0, CANVAS_SIZE, CANVAS_SIZE)
+                    return RawIconLayers(
+                        fg432 = null,
+                        bg432 = null,
+                        full432 = null,
+                        legacy432 = null,
+                        preview240 = preview,
+                    )
+                }
+
+                val fgBmp = fgDrawable?.let { renderDrawable(it, CANVAS_SIZE) }
                 val bgBmp = if (keepLayers) bgDrawable?.let { renderDrawable(it, CANVAS_SIZE) } else null
                 val fullBmp = Bitmap.createBitmap(CANVAS_SIZE, CANVAS_SIZE, Bitmap.Config.ARGB_8888)
                 val c = Canvas(fullBmp)
@@ -720,14 +919,16 @@ object PureIconScanner {
                 var preview = Bitmap.createScaledBitmap(cropped, 240, 240, true)
                 if (cropped !== preview && cropped !== fullBmp) cropped.recycle()
 
-                var uxFg432: Bitmap? = null
                 if (inRootMode && isSys && fgBmp != null) {
-                    loadSystemUxRecPair(context, packageName, allowSuFallback = keepLayers)?.let { (recFg240, recBg240) ->
-                        val apkAsp = bitmapOpaqueAspect(fgBmp)
-                        val uxAsp = bitmapOpaqueAspect(recFg240)
-                        if (apkAsp > 0f && uxAsp > 0f && abs(apkAsp - uxAsp) > 0.16f) {
-                            if (keepLayers) uxFg432 = Bitmap.createScaledBitmap(recFg240, CANVAS_SIZE, CANVAS_SIZE, true)
-                            if (recBg240 != null && recBg240.width >= 16 && recBg240.height >= 16) {
+                    val borrowedPair = romRecFg240?.let { it to romRecBg240 }
+                    val ownedPair = if (borrowedPair == null) loadRomPresetUxRecPair(context, uxPkg) else null
+                    val recPair = borrowedPair ?: ownedPair
+                    if (recPair != null) {
+                        val (recFg240, recBg240) = recPair
+                        if (recBg240 != null && recBg240.width >= 16 && recBg240.height >= 16) {
+                            val apkAsp = bitmapOpaqueAspect(fgBmp)
+                            val uxAsp = bitmapOpaqueAspect(recFg240)
+                            if (apkAsp > 0f && uxAsp > 0f && abs(apkAsp - uxAsp) > 0.16f) {
                                 val comp240 = Bitmap.createBitmap(recBg240.width, recBg240.height, Bitmap.Config.ARGB_8888)
                                 val cc = Canvas(comp240)
                                 cc.drawBitmap(recBg240, 0f, 0f, null)
@@ -746,8 +947,10 @@ object PureIconScanner {
                                 if (vpCrop !== preview) vpCrop.recycle()
                             }
                         }
-                        if (uxFg432 !== recFg240) recFg240.recycle()
-                        recBg240?.recycle()
+                        if (ownedPair != null) {
+                            ownedPair.first.recycle()
+                            ownedPair.second?.recycle()
+                        }
                     }
                 }
 
@@ -760,7 +963,6 @@ object PureIconScanner {
                     bg432 = bgBmp,
                     full432 = if (keepLayers) fullBmp else null,
                     legacy432 = null,
-                    uxFg432 = uxFg432,
                     romRecNight240 = romRecNight240,
                     romNsd240 = romNsd240,
                     romRecFg240 = romRecFg240,
@@ -769,17 +971,15 @@ object PureIconScanner {
                     nativeDark240 = nativeDark240,
                     nativeMonochrome240 = nativeMonochrome240,
                     preview240 = preview,
-                    isAdaptive = true,
                 )
             } else {
-                val legBmp = renderDrawable(raw, CANVAS_SIZE)
-                val preview = Bitmap.createScaledBitmap(legBmp, 240, 240, true)
-                if (!keepLayers && legBmp !== preview) legBmp.recycle()
+                val legBmp = if (keepLayers) renderDrawable(raw, CANVAS_SIZE) else null
+                val preview = if (legBmp != null) Bitmap.createScaledBitmap(legBmp, 240, 240, true) else renderDrawable(raw, 240)
                 RawIconLayers(
                     fg432 = null,
                     bg432 = null,
                     full432 = null,
-                    legacy432 = if (keepLayers) legBmp else null,
+                    legacy432 = legBmp,
                     romRecNight240 = romRecNight240,
                     romNsd240 = romNsd240,
                     romRecFg240 = romRecFg240,
@@ -788,7 +988,6 @@ object PureIconScanner {
                     nativeDark240 = nativeDark240,
                     nativeMonochrome240 = nativeMonochrome240,
                     preview240 = preview,
-                    isAdaptive = false,
                 )
             }
         } catch (_: OutOfMemoryError) {
@@ -912,45 +1111,18 @@ object PureIconScanner {
         return (maxX - minX + 1).toFloat() / max(1, maxY - minY + 1).toFloat()
     }
 
-    private fun loadSystemUxRecPair(
+    private fun loadRomPresetUxRecPair(
         context: Context,
         pkg: String,
-        allowSuFallback: Boolean,
     ): Pair<Bitmap, Bitmap?>? {
         return try {
+            val romDir = RootDeployer.findRomPresetUxDir(pkg) ?: return null
+            if (!romDir.isDirectory) return null
             val prefixes = getCustomIconActivityPrefixes(context, pkg)
-            val romDir = RootDeployer.findRomPresetUxDir(pkg)
-            if (romDir != null && romDir.isDirectory) {
-                val fg = findRomPresetPng(romDir, "recfg.png", prefixes)?.let { SafeBitmaps.decodeFile(it, maxEdge = 1024) }
-                if (fg != null) {
-                    val bg = findRomPresetPng(romDir, "recbg.png", prefixes)?.let { SafeBitmaps.decodeFile(it, maxEdge = 1024) }
-                    return fg to bg
-                }
-            }
-            if (!allowSuFallback) return null
-            val uxRoot = RootDeployer.detectUxRoot()
-            val cacheDir = File(context.cacheDir, "_ux_probe").apply { mkdirs() }
-            val tmpFg = File(cacheDir, "${pkg}_recfg.png")
-            val tmpBg = File(cacheDir, "${pkg}_recbg.png")
-            tmpFg.delete(); tmpBg.delete()
-            val sh = """
-                D="${cacheDir.absolutePath}"
-                UXR="$uxRoot"
-                if [ -f "${'$'}UXR/$pkg/recfg.png" ]; then
-                  UG=${'$'}(stat -c %u:%g "${'$'}D")
-                  CTX=${'$'}(stat -c %C "${'$'}D")
-                  cp -f "${'$'}UXR/$pkg/recfg.png" "${tmpFg.absolutePath}" 2>/dev/null || true
-                  [ -f "${'$'}UXR/$pkg/recbg.png" ] && cp -f "${'$'}UXR/$pkg/recbg.png" "${tmpBg.absolutePath}" 2>/dev/null || true
-                  chown "${'$'}UG" "${tmpFg.absolutePath}" "${tmpBg.absolutePath}" 2>/dev/null || true
-                  chcon "${'$'}CTX" "${tmpFg.absolutePath}" "${tmpBg.absolutePath}" 2>/dev/null || true
-                  chmod 0660 "${tmpFg.absolutePath}" "${tmpBg.absolutePath}" 2>/dev/null || true
-                fi
-            """.trimIndent()
-            RootDeployer.execSu(sh)
-            val fg = if (tmpFg.isFile) SafeBitmaps.decodeFile(tmpFg, maxEdge = 1024) else null
-            val bg = if (tmpBg.isFile) SafeBitmaps.decodeFile(tmpBg, maxEdge = 1024) else null
-            tmpFg.delete(); tmpBg.delete()
-            if (fg != null) fg to bg else null
+            val fg = findRomPresetPng(romDir, "recfg.png", prefixes)?.let { SafeBitmaps.decodeFile(it, maxEdge = 1024) }
+                ?: return null
+            val bg = findRomPresetPng(romDir, "recbg.png", prefixes)?.let { SafeBitmaps.decodeFile(it, maxEdge = 1024) }
+            fg to bg
         } catch (_: Throwable) {
             null
         }

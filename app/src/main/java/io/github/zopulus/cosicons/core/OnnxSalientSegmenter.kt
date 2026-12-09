@@ -26,10 +26,14 @@ class OnnxSalientSegmenter(context: Context) {
         private const val MODEL_SIZE = 320
         private const val PLANE_SIZE = MODEL_SIZE * MODEL_SIZE
         private val INPUT_SHAPE = longArrayOf(1L, 3L, MODEL_SIZE.toLong(), MODEL_SIZE.toLong())
+        private val NORM_R_LUT = FloatArray(256) { i -> ((i / 255.0f) - 0.485f) / 0.229f }
+        private val NORM_G_LUT = FloatArray(256) { i -> ((i / 255.0f) - 0.456f) / 0.224f }
+        private val NORM_B_LUT = FloatArray(256) { i -> ((i / 255.0f) - 0.406f) / 0.225f }
     }
 
-    // Lazy-allocated on first actual on-device inference (saves ~2.05 MB heap on cold launch)
+    // Lazy-allocated on first actual on-device inference (saves heap on cold launch)
     private val scratchPixels by lazy(LazyThreadSafetyMode.NONE) { IntArray(PLANE_SIZE) }
+    private val scratchPlanar by lazy(LazyThreadSafetyMode.NONE) { FloatArray(3 * PLANE_SIZE) }
     private val scratchFloatBuf by lazy(LazyThreadSafetyMode.NONE) { ByteBuffer.allocateDirect(3 * PLANE_SIZE * Float.SIZE_BYTES).order(ByteOrder.nativeOrder()).asFloatBuffer() }
     private val scratchRawMap by lazy(LazyThreadSafetyMode.NONE) { FloatArray(PLANE_SIZE) }
 
@@ -39,9 +43,13 @@ class OnnxSalientSegmenter(context: Context) {
         val ortEnv = OrtEnvironment.getEnvironment()
         val currentModelName = "u2netp_v4_r591_atomic.onnx"
         val modelFile = java.io.File(appContext.filesDir, currentModelName)
-        // Clean up any stale u2netp*.onnx from older versions so model upgrades take effect immediately
+        // Clean up any stale u2netp*.onnx or crashed u2netp-*.tmp files
         appContext.filesDir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name.startsWith("u2netp") && f.name.endsWith(".onnx") && f.name != currentModelName) {
+            if (f.isFile && f.name != currentModelName && (
+                    (f.name.startsWith("u2netp") && f.name.endsWith(".onnx")) ||
+                        (f.name.startsWith("u2netp-") && f.name.endsWith(".tmp"))
+                    )
+            ) {
                 runCatching { f.delete() }
             }
         }
@@ -78,30 +86,34 @@ class OnnxSalientSegmenter(context: Context) {
         val sess = ensureSession()
         val ortEnv = env ?: OrtEnvironment.getEnvironment()
 
-        val scaled = if (src.width == MODEL_SIZE && src.height == MODEL_SIZE) {
-            src
+        val swSrc = SafeBitmaps.ensureSoftwareArgb(src, recycleInputIfConverted = false)
+        val scaled = if (swSrc.width == MODEL_SIZE && swSrc.height == MODEL_SIZE) {
+            swSrc
         } else {
-            Bitmap.createScaledBitmap(src, MODEL_SIZE, MODEL_SIZE, true)
+            Bitmap.createScaledBitmap(swSrc, MODEL_SIZE, MODEL_SIZE, true)
         }
 
         val pixels = scratchPixels
         try {
             scaled.getPixels(pixels, 0, MODEL_SIZE, 0, 0, MODEL_SIZE, MODEL_SIZE)
         } finally {
-            if (scaled !== src) scaled.recycle()
+            if (scaled !== swSrc && scaled !== src) scaled.recycle()
+            if (swSrc !== src) swSrc.recycle()
         }
 
-        val floatBuf = scratchFloatBuf
+        val planar = scratchPlanar
+        val gOff = PLANE_SIZE
+        val bOff = 2 * PLANE_SIZE
         // ImageNet normalization: mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
         for (i in 0 until PLANE_SIZE) {
             val c = pixels[i]
-            val r = ((c shr 16) and 0xFF) / 255.0f
-            val g = ((c shr 8) and 0xFF) / 255.0f
-            val b = (c and 0xFF) / 255.0f
-            floatBuf.put(i, (r - 0.485f) / 0.229f)
-            floatBuf.put(PLANE_SIZE + i, (g - 0.456f) / 0.224f)
-            floatBuf.put(2 * PLANE_SIZE + i, (b - 0.406f) / 0.225f)
+            planar[i] = NORM_R_LUT[(c ushr 16) and 0xFF]
+            planar[gOff + i] = NORM_G_LUT[(c ushr 8) and 0xFF]
+            planar[bOff + i] = NORM_B_LUT[c and 0xFF]
         }
+        val floatBuf = scratchFloatBuf
+        floatBuf.rewind()
+        floatBuf.put(planar)
         floatBuf.rewind()
 
         val rawMap = scratchRawMap
@@ -120,32 +132,42 @@ class OnnxSalientSegmenter(context: Context) {
             if (v < minV) minV = v
             if (v > maxV) maxV = v
         }
-        val span = max(1e-5f, maxV - minV)
+        val invSpan = 1f / max(1e-5f, maxV - minV)
         for (i in rawMap.indices) {
-            rawMap[i] = ((rawMap[i] - minV) / span).coerceIn(0f, 1f)
+            rawMap[i] = ((rawMap[i] - minV) * invSpan).coerceIn(0f, 1f)
         }
 
         // Bilinear upsample from 320x320 -> targetSize x targetSize
         if (targetSize == MODEL_SIZE) return rawMap.copyOf()
         val out = FloatArray(targetSize * targetSize)
         val scale = (MODEL_SIZE - 1).toFloat() / max(1, targetSize - 1).toFloat()
+        val x0Arr = IntArray(targetSize)
+        val x1Arr = IntArray(targetSize)
+        val wxArr = FloatArray(targetSize)
+        for (x in 0 until targetSize) {
+            val sx = x * scale
+            val x0 = sx.toInt().coerceIn(0, MODEL_SIZE - 1)
+            x0Arr[x] = x0
+            x1Arr[x] = min(MODEL_SIZE - 1, x0 + 1)
+            wxArr[x] = sx - x0
+        }
         for (y in 0 until targetSize) {
             val sy = y * scale
             val y0 = sy.toInt().coerceIn(0, MODEL_SIZE - 1)
             val y1 = min(MODEL_SIZE - 1, y0 + 1)
             val wy = sy - y0
+            val oneMinusWy = 1f - wy
+            val row0 = y0 * MODEL_SIZE
+            val row1 = y1 * MODEL_SIZE
+            val dstRow = y * targetSize
             for (x in 0 until targetSize) {
-                val sx = x * scale
-                val x0 = sx.toInt().coerceIn(0, MODEL_SIZE - 1)
-                val x1 = min(MODEL_SIZE - 1, x0 + 1)
-                val wx = sx - x0
-                val v00 = rawMap[y0 * MODEL_SIZE + x0]
-                val v01 = rawMap[y0 * MODEL_SIZE + x1]
-                val v10 = rawMap[y1 * MODEL_SIZE + x0]
-                val v11 = rawMap[y1 * MODEL_SIZE + x1]
-                val top = v00 * (1f - wx) + v01 * wx
-                val bot = v10 * (1f - wx) + v11 * wx
-                out[y * targetSize + x] = top * (1f - wy) + bot * wy
+                val x0 = x0Arr[x]
+                val x1 = x1Arr[x]
+                val wx = wxArr[x]
+                val oneMinusWx = 1f - wx
+                val top = rawMap[row0 + x0] * oneMinusWx + rawMap[row0 + x1] * wx
+                val bot = rawMap[row1 + x0] * oneMinusWx + rawMap[row1 + x1] * wx
+                out[dstRow + x] = top * oneMinusWy + bot * wy
             }
         }
         return out

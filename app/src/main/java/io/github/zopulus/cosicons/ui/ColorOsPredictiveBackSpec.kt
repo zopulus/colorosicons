@@ -65,6 +65,7 @@ import io.github.suqi8.coui.kmp.nav.transition.navGraphicsTransition
 import io.github.suqi8.coui.kmp.overlay.OverlayBottomSheet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.cos
@@ -469,26 +470,26 @@ fun rememberColorOSLeadingCornerShape(): Shape {
     val context = LocalContext.current
     val density = LocalDensity.current
     val rootWindowInsets = LocalView.current.rootWindowInsets
-    return remember(density, rootWindowInsets) {
-        val fallbackPx = with(density) { COLOROS_FALLBACK_SCREEN_CORNER_RADIUS.toPx() }
-        val frameworkRadii = resolveFrameworkCornerRadiiPx(context)
+    val fallbackPx = with(density) { COLOROS_FALLBACK_SCREEN_CORNER_RADIUS.toPx() }
+    val frameworkRadii = remember(context) { resolveFrameworkCornerRadiiPx(context) }
 
-        var tl = frameworkRadii.topPx?.toFloat() ?: fallbackPx
-        var tr = frameworkRadii.topPx?.toFloat() ?: fallbackPx
-        var br = frameworkRadii.bottomPx?.toFloat() ?: fallbackPx
-        var bl = frameworkRadii.bottomPx?.toFloat() ?: fallbackPx
+    var tl = frameworkRadii.topPx?.toFloat() ?: fallbackPx
+    var tr = frameworkRadii.topPx?.toFloat() ?: fallbackPx
+    var br = frameworkRadii.bottomPx?.toFloat() ?: fallbackPx
+    var bl = frameworkRadii.bottomPx?.toFloat() ?: fallbackPx
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && rootWindowInsets != null) {
-            rootWindowInsets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)
-                ?.radius?.takeIf { it > 0 }?.let { tl = it.toFloat() }
-            rootWindowInsets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)
-                ?.radius?.takeIf { it > 0 }?.let { tr = it.toFloat() }
-            rootWindowInsets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)
-                ?.radius?.takeIf { it > 0 }?.let { br = it.toFloat() }
-            rootWindowInsets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)
-                ?.radius?.takeIf { it > 0 }?.let { bl = it.toFloat() }
-        }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && rootWindowInsets != null) {
+        rootWindowInsets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)
+            ?.radius?.takeIf { it > 0 }?.let { tl = it.toFloat() }
+        rootWindowInsets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)
+            ?.radius?.takeIf { it > 0 }?.let { tr = it.toFloat() }
+        rootWindowInsets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)
+            ?.radius?.takeIf { it > 0 }?.let { br = it.toFloat() }
+        rootWindowInsets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)
+            ?.radius?.takeIf { it > 0 }?.let { bl = it.toFloat() }
+    }
 
+    return remember(tl, tr, br, bl) {
         ColorOSLeadingCornerShape(
             topLeftPx = tl,
             topRightPx = tr,
@@ -595,8 +596,15 @@ fun PredictiveDismissHandler(
     val currentOnDismiss by rememberUpdatedState(onDismiss)
 
     LaunchedEffect(state, enabled) {
-        if (!enabled && !state.isDragging && state.settleJob?.isActive != true) {
-            state.reset()
+        if (enabled) {
+            if (!state.isDragging && state.settleJob?.isActive != true && state.progress > 0f) {
+                state.reset()
+            }
+        } else if (!state.isDragging && state.settleJob?.isActive != true && state.progress > 0f) {
+            delay(450L)
+            if (!state.isDragging && state.settleJob?.isActive != true) {
+                state.reset()
+            }
         }
     }
 
@@ -709,8 +717,10 @@ fun CouiPredictiveBottomSheet(
 
     LaunchedEffect(show) {
         if (show) {
+            dismissState.reset()
             context.notifyInteractiveMotionForRefreshRate()
-        } else {
+        } else if (dismissState.progress > 0f) {
+            delay(450L)
             dismissState.reset()
         }
     }
@@ -726,7 +736,6 @@ fun CouiPredictiveBottomSheet(
                 rootHost.register(entry)
                 onDispose {
                     entry.enabled = false
-                    dismissState.reset()
                     rootHost.unregister(entry)
                 }
             }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Base64
 import io.github.zopulus.cosicons.core.AiRedrawBackend
+import io.github.zopulus.cosicons.core.AppDiagnosticLogger
 import io.github.zopulus.cosicons.core.AppIconEntry
 import io.github.zopulus.cosicons.core.CloudAiRedrawEngine
 import io.github.zopulus.cosicons.core.CloudChatAttachment
@@ -17,6 +18,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlin.math.abs
@@ -31,9 +33,11 @@ internal object AiChatHistoryStore {
     private const val DIR_NAME = "ai_chat_history"
     private const val SESSION_FILE = "session.json"
     private const val MAX_SAVED_MESSAGES = 30
-    private val LEADING_JSON_NULLS_REGEX = Regex("""^(?:null\s*)+""")
     private val SVG_BLOCK_STRIP_REGEX = Regex("""<svg\b[^>]*>[\s\S]*?</svg>""", RegexOption.IGNORE_CASE)
     private val ioLock = Any()
+
+    @Volatile
+    internal var testForceWriteFailure: Boolean = false
 
     private fun JSONObject.optSafeString(key: String, fallback: String = ""): String =
         if (isNull(key)) fallback else optString(key, fallback)
@@ -43,6 +47,39 @@ internal object AiChatHistoryStore {
 
     private fun packageDir(context: Context, packageName: String): File =
         File(rootDir(context), packageName)
+
+    fun hasSavedSessionOnDisk(context: Context, packageName: String): Boolean {
+        synchronized(ioLock) {
+            return File(packageDir(context, packageName), SESSION_FILE).isFile
+        }
+    }
+
+    fun rebindSavedPayloadFiles(context: Context, session: CloudChatSession): CloudChatSession {
+        val pkgDir = File(File(context.filesDir, DIR_NAME), session.app.packageName)
+        if (!pkgDir.isDirectory) return session
+        var changed = false
+        val updatedMessages = session.messages.map { msg ->
+            if (msg.attachments.isEmpty()) {
+                msg
+            } else {
+                var msgChanged = false
+                val nextAtts = msg.attachments.map { att ->
+                    val savedPayload = File(pkgDir, "att_${att.id}_payload.bin")
+                    if (savedPayload.isFile && savedPayload.length() > 0L &&
+                        att.payloadFile?.absolutePath != savedPayload.absolutePath
+                    ) {
+                        msgChanged = true
+                        changed = true
+                        att.copy(payloadFile = savedPayload)
+                    } else {
+                        att
+                    }
+                }
+                if (msgChanged) msg.copy(attachments = nextAtts) else msg
+            }
+        }
+        return if (changed) session.copy(messages = updatedMessages) else session
+    }
 
     fun scanPackagesWithHistory(context: Context): Set<String> {
         synchronized(ioLock) {
@@ -76,6 +113,12 @@ internal object AiChatHistoryStore {
                 }.toSet()
                 val keptMessages = session.messages.dropLast(recent.size).filter { it.id in activeIds } + recent
                 val referencedFiles = HashSet<String>()
+                for (pendingAtt in session.pendingAttachments) {
+                    val pf = pendingAtt.payloadFile
+                    if (pf != null && pf.parentFile?.absolutePath == pkgDir.absolutePath) {
+                        referencedFiles.add(pf.name)
+                    }
+                }
 
                 val messagesJson = JSONArray()
                 for (msg in keptMessages) {
@@ -105,6 +148,30 @@ internal object AiChatHistoryStore {
                                     thumbFileName = ""
                                 }
                             }
+                            var payloadFileName = ""
+                            val candidateName = "att_${att.id}_payload.bin"
+                            val payloadFile = File(pkgDir, candidateName)
+                            val srcPayloadFile = att.payloadFile?.takeIf { it.isFile && it.length() > 0L }
+                            if (!payloadFile.isFile || payloadFile.length() <= 0L) {
+                                if (srcPayloadFile != null || att.base64Data.isNotEmpty()) {
+                                    runCatching {
+                                        if (srcPayloadFile != null) {
+                                            if (srcPayloadFile.absolutePath != payloadFile.absolutePath) {
+                                                copyFileAtomic(srcPayloadFile, payloadFile)
+                                            }
+                                        } else {
+                                            val rawBytes = Base64.decode(att.base64Data, Base64.DEFAULT)
+                                            if (rawBytes.isNotEmpty()) {
+                                                writeBytesAtomic(rawBytes, payloadFile)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (payloadFile.isFile && payloadFile.length() > 0L) {
+                                payloadFileName = candidateName
+                                referencedFiles.add(candidateName)
+                            }
                             attArr.put(
                                 JSONObject().apply {
                                     put("id", att.id)
@@ -112,8 +179,9 @@ internal object AiChatHistoryStore {
                                     put("mimeType", att.mimeType)
                                     put("isImage", att.isImage)
                                     if (thumbFileName.isNotEmpty()) put("thumbFile", thumbFileName)
+                                    if (payloadFileName.isNotEmpty()) put("payloadFile", payloadFileName)
                                     att.textContent?.takeIf { it.isNotEmpty() }?.let { txt ->
-                                        put("textContent", txt.take(16_000))
+                                        put("textContent", txt.take(32_000))
                                     }
                                 },
                             )
@@ -226,16 +294,28 @@ internal object AiChatHistoryStore {
 
                 val tmpFile = File(pkgDir, "$SESSION_FILE.tmp")
                 val dstFile = File(pkgDir, SESSION_FILE)
-                tmpFile.writeText(rootJson.toString(), Charsets.UTF_8)
-                Files.move(tmpFile.toPath(), dstFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                try {
+                    if (testForceWriteFailure) {
+                        throw java.io.IOException("Simulated disk write failure")
+                    }
+                    tmpFile.writeText(rootJson.toString(), Charsets.UTF_8)
+                    moveReplaceAtomic(tmpFile, dstFile)
+                } finally {
+                    tmpFile.delete()
+                }
 
                 pkgDir.listFiles()?.forEach { f ->
-                    if (f.isFile && f.name.endsWith(".png") && !referencedFiles.contains(f.name)) {
+                    if (f.isFile &&
+                        (f.name.endsWith(".png") || f.name.endsWith(".bin") || f.name.endsWith(".tmp")) &&
+                        !referencedFiles.contains(f.name)
+                    ) {
                         f.delete()
                     }
                 }
                 true
-            }.getOrElse { File(packageDir(context, pkg), SESSION_FILE).isFile }
+            }.onFailure { e ->
+                AppDiagnosticLogger.warn("ChatHistory", "保存 AI 会话历史失败: $pkg", e)
+            }.getOrDefault(false)
         }
     }
 
@@ -245,6 +325,7 @@ internal object AiChatHistoryStore {
         originalPreview: Bitmap?,
         composer: UnifiedIconComposer,
         baseStyleConfig: StudioStyleConfig,
+        includeLargeTiles: Boolean = true,
     ): LoadedChatHistory? = synchronized(ioLock) {
         val pkgDir = packageDir(context, app.packageName)
         val jsonFile = File(pkgDir, SESSION_FILE)
@@ -279,6 +360,26 @@ internal object AiChatHistoryStore {
 
             var maxId = 0L
             val messagesArr = rootJson.optJSONArray("messages") ?: JSONArray()
+            val slotActiveObj = rootJson.optJSONObject("slotActiveDrafts")
+            val legacyActiveObj = rootJson.optJSONObject("activeDrafts")
+
+            // Pre-identify active message ratio overrides so active slot snapshots are composed once
+            // at their exact active safeRatio without allocating and leaking an unused default-ratio bundle.
+            val activeRatioOverrideByMsgId = HashMap<Long, Float>(6)
+            for (backend in AiRedrawBackend.entries) {
+                for (mode in IconTargetMode.entries) {
+                    val slot = ChatSlotKey(backend, mode)
+                    val entryObj = slotActiveObj?.optJSONObject(slot.storageKey)
+                        ?: if (slotActiveObj == null) legacyActiveObj?.optJSONObject(mode.name) else null
+                    if (entryObj != null && entryObj.has("msgId") && entryObj.has("safeRatio")) {
+                        val mid = entryObj.optLong("msgId", -1L)
+                        if (mid > 0L) {
+                            activeRatioOverrideByMsgId[mid] = entryObj.optDouble("safeRatio", 0.72).toFloat().coerceIn(0.50f, 1.10f)
+                        }
+                    }
+                }
+            }
+
             val restoredMessages = ArrayList<CloudChatMessage>(messagesArr.length())
 
             for (i in 0 until messagesArr.length()) {
@@ -293,12 +394,12 @@ internal object AiChatHistoryStore {
                     AiRedrawBackend.valueOf(mObj.optSafeString("backend", AiRedrawBackend.CLOUD.name))
                 }.getOrDefault(AiRedrawBackend.CLOUD)
                 val rawStoredText = mObj.optSafeString("text")
-                val rawModelOutput = mObj.optSafeString("rawModelOutput").replace(LEADING_JSON_NULLS_REGEX, "")
+                val rawModelOutput = mObj.optSafeString("rawModelOutput").replace(CloudAiRedrawEngine.LEADING_JSON_NULLS_REGEX, "")
                 val text = if (!isUser && rawStoredText.startsWith("nullnull")) {
                     val strippedSvg = rawModelOutput.replace(SVG_BLOCK_STRIP_REGEX, "")
                     CloudAiRedrawEngine.cleanModelReplyNote(strippedSvg, "已按要求重绘${msgMode.title}")
                 } else {
-                    rawStoredText.replace(LEADING_JSON_NULLS_REGEX, "")
+                    rawStoredText.replace(CloudAiRedrawEngine.LEADING_JSON_NULLS_REGEX, "")
                 }
 
                 val attachments = ArrayList<CloudChatAttachment>()
@@ -309,11 +410,15 @@ internal object AiChatHistoryStore {
                         val attId = aObj.optLong("id", msgId * 10 + j)
                         if (attId > maxId) maxId = attId
                         val thumbName = aObj.optString("thumbFile", "")
-                        val thumbFile = if (thumbName.isNotEmpty()) File(pkgDir, thumbName) else null
-                        val thumbBytes = thumbFile?.takeIf { it.isFile }?.let { runCatching { it.readBytes() }.getOrNull() }
-                        val thumbBmp = thumbBytes?.let { SafeBitmaps.decodeByteArray(it, maxEdge = 512) }
+                        val thumbFile = if (thumbName.isNotEmpty()) File(pkgDir, thumbName).takeIf { it.isFile } else null
+                        val thumbBmp = thumbFile?.let { SafeBitmaps.decodeFile(it, maxEdge = 256) }
+                        val payloadName = aObj.optString("payloadFile", "")
                         val isImage = aObj.optBoolean("isImage", false)
-                        val b64 = if (isImage && thumbBytes != null) Base64.encodeToString(thumbBytes, Base64.NO_WRAP) else ""
+                        val lazyPayloadFile = when {
+                            payloadName.isNotEmpty() -> File(pkgDir, payloadName).takeIf { it.isFile && it.length() > 0L }
+                            isImage && thumbFile != null -> thumbFile
+                            else -> null
+                        }
                         attachments.add(
                             CloudChatAttachment(
                                 id = attId,
@@ -321,7 +426,8 @@ internal object AiChatHistoryStore {
                                 mimeType = aObj.optSafeString("mimeType", "image/png"),
                                 isImage = isImage,
                                 previewBitmap = thumbBmp,
-                                base64Data = b64,
+                                base64Data = "",
+                                payloadFile = lazyPayloadFile,
                                 textContent = aObj.optSafeString("textContent").takeIf { it.isNotEmpty() },
                             ),
                         )
@@ -351,7 +457,8 @@ internal object AiChatHistoryStore {
                             bg2x2 = loadOptBmp("bg2x2File"),
                         ).takeIf { it.hasAny }
                         val transparentFg = snapObj.optBoolean("transparentFg", msgMode != IconTargetMode.ART_PLUS || artBgBmp != null)
-                        val snapRatio = snapObj.optDouble("safeRatio", 0.72).toFloat().coerceIn(0.50f, 1.10f)
+                        val snapRatio = activeRatioOverrideByMsgId[msgId]
+                            ?: snapObj.optDouble("safeRatio", 0.72).toFloat().coerceIn(0.50f, 1.10f)
                         val cfg = styleConfigWithModeRatio(baseStyleConfig, msgMode, snapRatio)
                         val bundle = runCatching {
                             composer.composeFromCloudRedraw(
@@ -362,6 +469,7 @@ internal object AiChatHistoryStore {
                                 config = cfg,
                                 artBgBitmap = artBgBmp,
                                 multiRatioSlots = loadedSlots,
+                                includeLargeTiles = includeLargeTiles,
                             )
                         }.getOrElse {
                             rawBmp.recycle()
@@ -397,8 +505,6 @@ internal object AiChatHistoryStore {
             }
 
             val restoredDrafts = HashMap<ChatSlotKey, CloudModeDraft>(6)
-            val slotActiveObj = rootJson.optJSONObject("slotActiveDrafts")
-            val legacyActiveObj = rootJson.optJSONObject("activeDrafts")
 
             for (backend in AiRedrawBackend.entries) {
                 for (mode in IconTargetMode.entries) {
@@ -406,20 +512,22 @@ internal object AiChatHistoryStore {
                     val slotEntryObj = slotActiveObj?.optJSONObject(slot.storageKey)
                     val legacyEntryObj = if (slotActiveObj == null) legacyActiveObj?.optJSONObject(mode.name) else null
 
-                    val targetMsg = when {
+                    val targetIdx = when {
                         slotEntryObj != null -> {
                             val targetId = slotEntryObj.optLong("msgId", -1L)
-                            restoredMessages.firstOrNull { it.id == targetId && it.snapshotDraft != null }
+                            restoredMessages.indexOfFirst { it.id == targetId && it.snapshotDraft != null }
                         }
                         legacyEntryObj != null -> {
                             val targetId = legacyEntryObj.optLong("msgId", -1L)
-                            restoredMessages.firstOrNull { it.id == targetId && it.backend == backend && it.snapshotDraft != null }
+                            restoredMessages.indexOfFirst { it.id == targetId && it.backend == backend && it.snapshotDraft != null }
                         }
                         else -> {
-                            restoredMessages.lastOrNull { it.backend == backend && it.mode == mode && it.snapshotDraft != null }
+                            restoredMessages.indexOfLast { it.backend == backend && it.mode == mode && it.snapshotDraft != null }
                         }
                     }
-                    val baseSnap = targetMsg?.snapshotDraft ?: continue
+                    if (targetIdx < 0) continue
+                    val targetMsg = restoredMessages[targetIdx]
+                    val baseSnap = targetMsg.snapshotDraft ?: continue
                     val activeRatio = (slotEntryObj ?: legacyEntryObj)
                         ?.optDouble("safeRatio", baseSnap.safeRatio.toDouble())
                         ?.toFloat()
@@ -439,12 +547,16 @@ internal object AiChatHistoryStore {
                                 config = cfg,
                                 artBgBitmap = baseSnap.artBgBitmap,
                                 multiRatioSlots = baseSnap.multiRatioSlots,
+                                includeLargeTiles = includeLargeTiles,
                             )
                         }.getOrNull()
-                        restoredDrafts[slot] = if (customBundle != null) {
-                            baseSnap.copy(bundle = customBundle, safeRatio = activeRatio)
+                        if (customBundle != null) {
+                            baseSnap.bundle.recycleOwnedBitmaps()
+                            val updatedDraft = baseSnap.copy(bundle = customBundle, safeRatio = activeRatio)
+                            restoredMessages[targetIdx] = targetMsg.copy(snapshotDraft = updatedDraft)
+                            restoredDrafts[slot] = updatedDraft
                         } else {
-                            baseSnap
+                            restoredDrafts[slot] = baseSnap
                         }
                     }
                 }
@@ -453,18 +565,14 @@ internal object AiChatHistoryStore {
             val restoredSelectedSlots = HashMap<ChatSlotKey, Set<CustomTileSlot>>(6)
             val selObj = rootJson.optJSONObject("slotSelectedTiles")
             for ((slot, _) in restoredDrafts) {
-                val savedArr = selObj?.optJSONArray(slot.storageKey)
+                val savedArr = selObj?.optJSONArray(slot.storageKey) ?: continue
                 val parsedSet = LinkedHashSet<CustomTileSlot>(4)
-                if (savedArr != null) {
-                    for (k in 0 until savedArr.length()) {
-                        val name = if (savedArr.isNull(k)) "" else savedArr.optString(k, "")
-                        runCatching { CustomTileSlot.valueOf(name) }.getOrNull()?.let { parsedSet.add(it) }
-                    }
+                for (k in 0 until savedArr.length()) {
+                    val name = if (savedArr.isNull(k)) "" else savedArr.optString(k, "")
+                    runCatching { CustomTileSlot.valueOf(name) }.getOrNull()?.let { parsedSet.add(it) }
                 }
-                restoredSelectedSlots[slot] = if (parsedSet.isNotEmpty()) {
-                    parsedSet
-                } else {
-                    CustomTileSlot.entries.toSet()
+                if (parsedSet.isNotEmpty() && parsedSet.size < CustomTileSlot.entries.size) {
+                    restoredSelectedSlots[slot] = parsedSet
                 }
             }
 
@@ -528,13 +636,47 @@ internal object AiChatHistoryStore {
             IconTargetMode.MONET -> base.copy(monetSafeRatio = ratio)
         }
 
+    private fun moveReplaceAtomic(tmp: File, dst: File) {
+        try {
+            Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    private fun copyFileAtomic(src: File, dst: File) {
+        val tmp = File(dst.parentFile, "${dst.name}.tmp")
+        try {
+            src.inputStream().use { input ->
+                FileOutputStream(tmp).use { out ->
+                    input.copyTo(out)
+                }
+            }
+            moveReplaceAtomic(tmp, dst)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    private fun writeBytesAtomic(bytes: ByteArray, dst: File) {
+        val tmp = File(dst.parentFile, "${dst.name}.tmp")
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(bytes)
+            }
+            moveReplaceAtomic(tmp, dst)
+        } finally {
+            tmp.delete()
+        }
+    }
+
     private fun writeBitmapPng(bmp: Bitmap, dst: File) {
         val tmp = File(dst.parentFile, "${dst.name}.tmp")
         try {
             FileOutputStream(tmp).use { out ->
                 check(bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) { "无法写入历史记录图片" }
             }
-            Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            moveReplaceAtomic(tmp, dst)
         } finally {
             tmp.delete()
         }

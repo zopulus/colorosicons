@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -80,6 +81,7 @@ import io.github.zopulus.cosicons.UiState
 import io.github.zopulus.cosicons.core.CustomTileSlot
 import io.github.zopulus.cosicons.core.IconTargetMode
 import io.github.zopulus.cosicons.core.WorkMode
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 private val StandardRatioKeyPoints = listOf(0.72f)
@@ -92,10 +94,17 @@ fun StudioPreviewSheet(
     vm: MainViewModel,
 ) {
     val blur = rememberCouiPanelBlur(MaterialBlurDefaults::bottomSheet)
-    // Retain last non-null session during OverlayBottomSheet's ColorOS 17 spring exit animation
+    // Retain last non-null session during OverlayBottomSheet's ColorOS 17 spring exit animation,
+    // then release its ~13-19 MB bitmap references once the sheet finishes sliding off-screen.
     var cachedSession by remember { mutableStateOf(session) }
     if (session != null) {
         cachedSession = session
+    }
+    LaunchedEffect(session == null) {
+        if (session == null && cachedSession != null) {
+            delay(450L)
+            cachedSession = null
+        }
     }
     val displaySession = session ?: cachedSession
     val liveRatioState = vm.studioLiveRatio.collectAsState()
@@ -108,7 +117,7 @@ fun StudioPreviewSheet(
         }
     } == true
 
-    var pickingSlot by remember { mutableStateOf(CustomTileSlot.TILE_1X1) }
+    var pickingSlot by rememberSaveable { mutableStateOf(CustomTileSlot.TILE_1X1) }
     val pickCustomImageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent(),
     ) { uri ->
@@ -242,6 +251,7 @@ fun StudioPreviewSheet(
     StudioImageCropDialog(
         request = session?.pendingCrop,
         isNormalMode = isNormalMode,
+        isApplying = session?.isApplyingCrop == true,
         onCancel = { vm.cancelStudioCrop() },
         onConfirm = { slot, croppedBmp -> vm.confirmStudioCrop(slot, croppedBmp) },
     )
@@ -334,7 +344,7 @@ private fun BentoPreviewStageCard(
                 }
             }
 
-            val isReady = !session.isGenerating && session.previewBundle != null && session.rawLayers != null
+            val isReady = !session.isGenerating && session.previewBundle != null && session.originalPreview240 != null
 
             // Constant-height Bento viewport (exact span2 height in both loading and ready states -> zero jump)
             Crossfade(
@@ -362,7 +372,7 @@ private fun BentoPreviewStageCard(
                         }
                     }
                 } else {
-                    val rawLayers = session.rawLayers ?: return@Crossfade
+                    val preview240 = session.originalPreview240 ?: return@Crossfade
                     val bundle = session.previewBundle ?: return@Crossfade
                     val cust1x1 = session.customTiles.containsKey(CustomTileSlot.TILE_1X1)
                     val cust2x1 = session.customTiles.containsKey(CustomTileSlot.TILE_2X1)
@@ -382,8 +392,8 @@ private fun BentoPreviewStageCard(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(gutter),
                             ) {
-                                val origImg = remember(rawLayers.preview240) {
-                                    rawLayers.preview240.takeIf { !it.isRecycled }?.asImageBitmap()
+                                val origImg = remember(preview240) {
+                                    preview240.takeIf { !it.isRecycled }?.asImageBitmap()
                                 }
                                 Box(
                                     modifier = Modifier
@@ -776,7 +786,7 @@ private fun NormalPackPreviewStageCard(
                 }
             }
 
-            val isReady = !session.isGenerating && session.previewBundle != null && session.rawLayers != null
+            val isReady = !session.isGenerating && session.previewBundle != null && session.originalPreview240 != null
             Crossfade(
                 targetState = isReady,
                 animationSpec = couiSpring(0.26f),
@@ -802,15 +812,15 @@ private fun NormalPackPreviewStageCard(
                         }
                     }
                 } else {
-                    val rawLayers = session.rawLayers ?: return@Crossfade
+                    val preview240 = session.originalPreview240 ?: return@Crossfade
                     val bundle = session.previewBundle ?: return@Crossfade
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val origImg = remember(rawLayers.preview240) {
-                            rawLayers.preview240.takeIf { !it.isRecycled }?.asImageBitmap()
+                        val origImg = remember(preview240) {
+                            preview240.takeIf { !it.isRecycled }?.asImageBitmap()
                         }
                         Box(
                             modifier = Modifier
