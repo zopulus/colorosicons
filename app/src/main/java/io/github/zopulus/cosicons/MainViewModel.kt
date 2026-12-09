@@ -1,10 +1,12 @@
 package io.github.zopulus.cosicons
 
 import android.app.Application
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Handler
@@ -12,6 +14,7 @@ import android.os.Looper
 import android.util.LruCache
 import android.widget.Toast
 import androidx.compose.runtime.Immutable
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.zopulus.cosicons.core.AiHistoryTurn
@@ -308,7 +311,39 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var localAiDownloadJob: Job? = null
     private var updateCheckJob: Job? = null
     @Volatile private var pendingInstallApk: File? = null
+    @Volatile private var pendingReinstallAfterUninstallApk: File? = null
     @Volatile private var pendingInstallAction: (() -> Unit)? = null
+    private val companionPackPackageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            val pkg = intent.data?.schemeSpecificPart ?: return
+            if (pkg != CompanionIconPackBuilder.COMPANION_PACK_PACKAGE) return
+            val appCtx = getApplication<Application>()
+            when (action) {
+                Intent.ACTION_PACKAGE_REMOVED -> {
+                    val replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
+                    if (!replacing) {
+                        refreshInstalledPackStatusAsync()
+                        val nextApk = pendingReinstallAfterUninstallApk
+                        if (nextApk != null && nextApk.isFile) {
+                            pendingReinstallAfterUninstallApk = null
+                            triggerPackInstallOnMain(nextApk)
+                        }
+                    }
+                }
+                Intent.ACTION_PACKAGE_ADDED, Intent.ACTION_PACKAGE_REPLACED -> {
+                    pendingReinstallAfterUninstallApk = null
+                    File(File(appCtx.cacheDir, "shared_apks"), "CosIcons_CompanionPack.apk").delete()
+                    refreshInstalledPackStatusAsync()
+                    val toastAt = prefs.getLong("pending_pack_install_toast_at_ms", 0L)
+                    if (toastAt > 0L && System.currentTimeMillis() - toastAt in 0L..600_000L) {
+                        prefs.edit().remove("pending_pack_install_toast_at_ms").apply()
+                        postSnack("伴生图标包已安装更新")
+                    }
+                }
+            }
+        }
+    }
     private val nextMsgId = AtomicLong(System.currentTimeMillis())
     private val warmChatSessions = LinkedHashMap<String, CloudChatSession>(4, 0.75f, true)
 
@@ -667,6 +702,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     init {
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_PACKAGE_ADDED)
+                addAction(Intent.ACTION_PACKAGE_REPLACED)
+                addAction(Intent.ACTION_PACKAGE_REMOVED)
+                addDataScheme("package")
+            }
+            ContextCompat.registerReceiver(
+                app,
+                companionPackPackageReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+        }
         if (_state.value.autoCheckUpdate) {
             viewModelScope.launch {
                 delay(1600L)
@@ -1205,12 +1254,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         CompanionIconPackBuilder.openUnknownSourcesPermissionSettings(appCtx)
     }
 
+    private fun refreshInstalledPackStatusAsync() {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            val packStatus = CompanionIconPackBuilder.queryInstalledPackStatus(appCtx)
+            val packStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
+            val packPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, packStatus)
+            _state.update {
+                it.copy(
+                    installedPackStatus = packStatus,
+                    packStagedByMode = packStaged,
+                    packPendingByMode = packPending,
+                )
+            }
+        }
+    }
+
     private fun triggerPackInstallOnMain(apkFile: File) {
         mainHandler.post {
             val appCtx = getApplication<Application>()
             if (appCtx.packageManager.canRequestPackageInstalls()) {
                 pendingInstallApk = null
-                CompanionIconPackBuilder.launchApkInstaller(appCtx, apkFile)
+                if (CompanionIconPackBuilder.hasInstalledPackSignatureMismatch(appCtx)) {
+                    pendingReinstallAfterUninstallApk = apkFile
+                    postSnack("检测到旧版伴生图标包签名不一致，请先确认卸载后自动安装")
+                    CompanionIconPackBuilder.launchUninstallCompanionPack(appCtx)
+                } else {
+                    CompanionIconPackBuilder.launchApkInstaller(appCtx, apkFile)
+                }
             } else {
                 pendingInstallApk = apkFile
                 _state.update { it.copy(showInstallPermissionDialog = true) }
@@ -1220,6 +1291,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onActivityResumed() {
         val appCtx = getApplication<Application>()
+        val pendingAfterUninstall = pendingReinstallAfterUninstallApk
+        if (pendingAfterUninstall != null &&
+            pendingAfterUninstall.isFile &&
+            !CompanionIconPackBuilder.isCompanionPackInstalled(appCtx)
+        ) {
+            pendingReinstallAfterUninstallApk = null
+            triggerPackInstallOnMain(pendingAfterUninstall)
+        }
         if (appCtx.packageManager.canRequestPackageInstalls()) {
             val resumeApk = pendingInstallApk
             val resumeAction = pendingInstallAction
@@ -3873,42 +3952,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun resetInstalledPackToInitialState() {
-        runWithInstallPermission {
-            viewModelScope.launch(Dispatchers.Default) {
-                val appCtx = getApplication<Application>()
-                _state.update { it.copy(busyMessage = "正在恢复初始状态安装包…") }
-                val res = try {
-                    withContext(Dispatchers.IO) {
-                        val apkRes = CompanionIconPackBuilder.buildInitialCleanPackApk(appCtx, clearStage = true)
-                        val nextStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
-                        val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, _state.value.installedPackStatus)
-                        prefs.edit()
-                            .putString("pack_style", IconPackStyle.DARK.name)
-                            .putString("pack_corner_preset", IconPackCornerPreset.ROUNDED_RECT.name)
-                            .apply()
-                        _state.update {
-                            it.copy(
-                                packStagedByMode = nextStaged,
-                                packPendingByMode = nextPending,
-                                packStyle = IconPackStyle.DARK,
-                                packCornerPreset = IconPackCornerPreset.ROUNDED_RECT,
-                            )
-                        }
-                        apkRes
-                    }
-                } finally {
-                    _state.update { it.copy(busyMessage = null) }
-                }
-                res.fold(
-                    onSuccess = { apkFile ->
-                        AppDiagnosticLogger.info("IconPack", "恢复初始状态伴生图标包构建成功")
-                        triggerPackInstallOnMain(apkFile)
-                    },
-                    onFailure = { e ->
-                        AppDiagnosticLogger.error("IconPack", "恢复初始状态伴生图标包构建失败", e)
-                        postSnack(e.message ?: "恢复初始状态失败")
-                    },
+        viewModelScope.launch(Dispatchers.IO) {
+            val appCtx = getApplication<Application>()
+            CompanionIconPackBuilder.clearPackStage(appCtx, mode = null)
+            val wasInstalled = CompanionIconPackBuilder.isCompanionPackInstalled(appCtx)
+            val packStatus = CompanionIconPackBuilder.queryInstalledPackStatus(appCtx)
+            val nextStaged = CompanionIconPackBuilder.scanPackStage(appCtx)
+            val nextPending = CompanionIconPackBuilder.scanPendingPackStage(appCtx, packStatus)
+            prefs.edit()
+                .putString("pack_style", IconPackStyle.DARK.name)
+                .putString("pack_corner_preset", IconPackCornerPreset.ROUNDED_RECT.name)
+                .apply()
+            _state.update {
+                it.copy(
+                    installedPackStatus = packStatus,
+                    packStagedByMode = nextStaged,
+                    packPendingByMode = nextPending,
+                    packStyle = IconPackStyle.DARK,
+                    packCornerPreset = IconPackCornerPreset.ROUNDED_RECT,
                 )
+            }
+            if (wasInstalled) {
+                AppDiagnosticLogger.info("IconPack", "已清空图标包暂存，拉起卸载伴生图标包恢复初始状态")
+                mainHandler.post {
+                    runCatching { CompanionIconPackBuilder.launchUninstallCompanionPack(appCtx) }
+                        .onFailure { e ->
+                            AppDiagnosticLogger.error("IconPack", "拉起卸载伴生图标包失败", e)
+                            postSnack("已清空暂存，请手动卸载伴生图标包")
+                        }
+                }
+            } else {
+                AppDiagnosticLogger.info("IconPack", "已清空图标包暂存并恢复初始设置")
+                postSnack("已清空图标包数据并恢复初始状态")
             }
         }
     }
@@ -4919,6 +4994,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        runCatching { getApplication<Application>().unregisterReceiver(companionPackPackageReceiver) }
         activeSystemToast?.cancel()
         activeSystemToast = null
         previewLoadJob?.cancel()

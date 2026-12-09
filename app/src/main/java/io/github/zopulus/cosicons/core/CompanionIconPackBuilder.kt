@@ -3,6 +3,7 @@ package io.github.zopulus.cosicons.core
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
@@ -20,7 +21,6 @@ import android.graphics.Shader
 import android.net.Uri
 import android.os.Environment
 import android.provider.Settings
-import android.util.TypedValue
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -38,8 +38,12 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.KeyFactory
+import java.security.KeyPairGenerator
+import java.security.SecureRandom
+import java.security.Signature
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.security.interfaces.RSAPublicKey
 import java.security.spec.PKCS8EncodedKeySpec
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -47,7 +51,6 @@ import java.util.Locale
 import java.util.Properties
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
-import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import kotlin.math.roundToInt
@@ -204,31 +207,38 @@ internal data class AppFilterItemEntry(
 )
 
 /**
- * Self-contained Icon Pack engine allowing **this APK itself (`io.github.zopulus.cosicons`)**
- * to serve directly as a native ColorOS (`OplusIconPackManager` / `OplusIconPackUtil`) and
- * standard Android (`ADW` / `Nova` / `Go`) icon pack without installing any separate companion app.
+ * Standalone Companion Icon Pack engine generating a lightweight, code-less (`android:hasCode="false"`)
+ * companion icon pack APK ([COMPANION_PACK_PACKAGE]) directly on-device and signing it with a
+ * device-local RSA-2048 keypair (`filesDir/companion_pack_signer`), ensuring the main app's
+ * release signing private key is never embedded in the distributed APK.
  *
  * Supports three independent styles ([IconPackStyle.DARK], [IconPackStyle.ART_PLUS], [IconPackStyle.MONET])
  * plus global shape masking ([IconPackCornerPreset]).
  */
 object CompanionIconPackBuilder {
 
+    const val COMPANION_PACK_PACKAGE = "io.github.zopulus.cosicons.pack"
+    private const val COMPANION_PACK_LABEL = "ColorOS 图标工坊"
+    private const val COMPANION_APK_FILE_NAME = "CosIcons_CompanionPack.apk"
+    private const val APPFILTER_ENTRY_PATH = "res/xml/appfilter.xml"
+    private const val PACK_LOGO_DRAWABLE = "ic_pack_logo"
+    private const val RES_ID_PACK_LOGO = 0x7f010000
+    private const val RES_ID_APPFILTER_XML = 0x7f020000
+
     private const val ICON_SIZE_PX = 240
 
     @Volatile
     internal var testLastApkUpdateMsOverride: Long? = null
     internal val testPackDirScanCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val signerLock = Any()
     private const val ZIPALIGN_EXTRA_HEADER_ID = 0xD935
     // Must be >= 1980-01-02 in all timezones so OpenJDK/ART ZipEntry.setTime() uses pure 32-bit DOS time
-    // instead of injecting a 9-byte 0x5455 Extended Timestamp extra header that shifts 16KB .so alignment.
+    // instead of injecting a 9-byte 0x5455 Extended Timestamp extra header that shifts alignment.
     private const val DOS_SAFE_TIMESTAMP_MS = 347_155_200_000L // 1981-01-01T00:00:00Z
     private const val DYNAMIC_DRAWABLE_PREFIX = "ic_pack_u"
     private const val GLOBAL_SHAPE_MASK_DRAWABLE = "ic_pack_umask"
     private const val GLOBAL_SHAPE_SCALE_FACTOR = "1.04"
-    private const val DYNAMIC_LIGHT_PATH_PREFIX = "res/drawable-nodpi/ic_pack_u"
-    private const val DYNAMIC_NIGHT_PATH_PREFIX = "res/drawable-night-nodpi/ic_pack_u"
     private const val SELF_PLACEHOLDER_DRAWABLE = "ic_pack_self"
-    private const val ANDROID_ATTR_VERSION_CODE = 0x0101021b
     private const val SPEC_PUBLIC = 0x40000000
     private const val SPEC_PUBLIC_UI_MODE = 0x40000200 // SPEC_PUBLIC (0x40000000) | ActivityInfo.CONFIG_UI_MODE (0x0200)
 
@@ -238,10 +248,26 @@ object CompanionIconPackBuilder {
     private fun installedBaselineRoot(context: Context): File =
         File(context.filesDir, "iconpack_installed_baseline")
 
+    private fun packSignerDir(context: Context): File =
+        File(context.filesDir, "companion_pack_signer").apply { mkdirs() }
+
+    fun isCompanionPackInstalled(context: Context): Boolean =
+        runCatching {
+            context.packageManager.getPackageInfo(COMPANION_PACK_PACKAGE, 0)
+            true
+        }.getOrDefault(false)
+
     private fun resolveLastApkUpdateMs(context: Context): Long =
         testLastApkUpdateMsOverride ?: runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+            context.packageManager.getPackageInfo(COMPANION_PACK_PACKAGE, 0).lastUpdateTime
         }.getOrDefault(0L)
+
+    private fun resolveNextCompanionVersionCode(context: Context): Int {
+        val cur = runCatching {
+            context.packageManager.getPackageInfo(COMPANION_PACK_PACKAGE, 0).longVersionCode.toInt()
+        }.getOrDefault(0)
+        return (cur + 1).coerceAtLeast(1)
+    }
 
     private fun modeDir(context: Context, mode: IconTargetMode): File =
         File(packStageRoot(context), mode.name.lowercase()).apply { mkdirs() }
@@ -275,9 +301,7 @@ object CompanionIconPackBuilder {
         context: Context,
         installed: InstalledPackStatus = queryInstalledPackStatus(context),
     ): StagedByMode {
-        val lastApkUpdateMs = testLastApkUpdateMsOverride ?: runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
-        }.getOrDefault(0L)
+        val lastApkUpdateMs = resolveLastApkUpdateMs(context)
 
         fun scanPendingFor(mode: IconTargetMode): Set<String> {
             testPackDirScanCount.incrementAndGet()
@@ -582,11 +606,15 @@ object CompanionIconPackBuilder {
     }
 
     /**
-     * Reads the active icon pack state baked directly into **this application's own `@xml/appfilter`**.
+     * Reads the active icon pack state from the installed standalone companion package
+     * ([COMPANION_PACK_PACKAGE]). Returns an empty [InstalledPackStatus] when not installed.
      */
     fun queryInstalledPackStatus(context: Context): InstalledPackStatus {
         val pm = context.packageManager
         return runCatching {
+            val packRes = pm.getResourcesForApplication(COMPANION_PACK_PACKAGE)
+            val appFilterId = packRes.getIdentifier("appfilter", "xml", COMPANION_PACK_PACKAGE)
+            if (appFilterId == 0) return InstalledPackStatus()
             val hidePhoneMgrTarget = PureIconScanner.isPhoneManagerTargetHiddenBehindShell(pm)
             val allPkgs = HashSet<String>()
             val darkPkgs = HashSet<String>()
@@ -594,7 +622,7 @@ object CompanionIconPackBuilder {
             val monetPkgs = HashSet<String>()
             var detectedStyle = IconPackStyle.DARK
             var detectedCorner: IconPackCornerPreset? = null
-            context.resources.getXml(R.xml.appfilter).use { parser ->
+            packRes.getXml(appFilterId).use { parser ->
                 var ev = parser.eventType
                 while (ev != XmlPullParser.END_DOCUMENT) {
                     if (ev == XmlPullParser.START_TAG) {
@@ -663,7 +691,7 @@ object CompanionIconPackBuilder {
     }
 
     /**
-     * Builds a self-updating APK of **this application itself (`io.github.zopulus.cosicons`)**
+     * Builds a signed standalone companion icon pack APK ([COMPANION_PACK_PACKAGE])
      * for the chosen Normal Mode [IconPackStyle] (`DARK`, `ART_PLUS`, or `MONET`) and [cornerPreset].
      */
     fun buildSignedIconPackApk(
@@ -674,8 +702,6 @@ object CompanionIconPackBuilder {
         hydrateMissingFromInstalled: Boolean = true,
     ): Result<File> = runCatching {
         val useMonet = packStyle.isMonet
-        val sourceApk = File(context.applicationInfo.sourceDir)
-        require(sourceApk.isFile) { "无法读取当前应用安装包路径" }
 
         if (hydrateMissingFromInstalled && overrideStyleTag != "INITIAL") {
             val installed = queryInstalledPackStatus(context)
@@ -698,17 +724,6 @@ object CompanionIconPackBuilder {
             }
         }
 
-        val appFilterEntryPath = TypedValue().let { tv ->
-            context.resources.getValue(R.xml.appfilter, tv, true)
-            tv.string?.toString()?.takeIf { it.isNotBlank() } ?: "res/xml/appfilter.xml"
-        }
-        val selfDrawableEntryPath = runCatching {
-            TypedValue().let { tv ->
-                context.resources.getValue(R.drawable.ic_pack_self, tv, true)
-                tv.string?.toString()?.takeIf { it.isNotBlank() }
-            }
-        }.getOrNull()
-
         val pm = context.packageManager
         val drawableNames = ArrayList<String>()
         val lightPaths = ArrayList<String>()
@@ -724,6 +739,13 @@ object CompanionIconPackBuilder {
             nightMode = packStyle == IconPackStyle.DARK,
         )
         val selfComp = ComponentName(context.packageName, "${context.packageName}.MainActivity").flattenToString()
+
+        // Entry 0 (0x7f010000): @drawable/ic_pack_logo referenced by AndroidManifest.xml
+        drawableNames.add(PACK_LOGO_DRAWABLE)
+        lightPaths.add("res/drawable-nodpi/$PACK_LOGO_DRAWABLE.png")
+        lightPayloads.add(selfLogoBytes)
+        nightPaths.add(null)
+        nightPayloads.add(null)
 
         // Global shape mask for unadapted desktop icons when Hyperellipse or Circle is selected
         val globalMaskName: String? = if (cornerPreset != IconPackCornerPreset.ROUNDED_RECT) {
@@ -883,30 +905,27 @@ object CompanionIconPackBuilder {
             nightPayloads.add(null)
         }
 
-        val signerPk8 = context.assets.open("self_signer.pk8").use { it.readBytes() }
-        val signerDer = context.assets.open("self_signer.der").use { it.readBytes() }
+        val (signerPk8, signerDer) = getOrCreateLocalPackSigner(context)
+        val targetVersionCode = resolveNextCompanionVersionCode(context)
 
         val outDir = File(context.cacheDir, "shared_apks").apply { mkdirs() }
-        val unsignedApk = File(outDir, "unsigned_self_pack.apk")
-        val signedApk = File(outDir, "CosIcons_SelfIconPack.apk")
+        val unsignedApk = File(outDir, "unsigned_companion_pack.apk")
+        val signedApk = File(outDir, COMPANION_APK_FILE_NAME)
         unsignedApk.delete()
         signedApk.delete()
 
-        patchApkFile(
-            sourceApk = sourceApk,
+        writeStandaloneCompanionApk(
             unsignedOutApk = unsignedApk,
-            appFilterEntryPath = appFilterEntryPath,
-            selfDrawableEntryPath = selfDrawableEntryPath,
-            selfDrawablePngBytes = selfLogoBytes,
+            versionCode = targetVersionCode,
             packStyle = packStyle,
             cornerPreset = cornerPreset,
             overrideStyleTag = overrideStyleTag,
             globalMaskDrawable = globalMaskName,
-            newDrawableNames = drawableNames,
-            newLightPaths = lightPaths,
-            newLightPayloads = lightPayloads,
-            newNightPaths = nightPaths,
-            newNightPayloads = nightPayloads,
+            drawableNames = drawableNames,
+            lightPaths = lightPaths,
+            lightPayloads = lightPayloads,
+            nightPaths = nightPaths,
+            nightPayloads = nightPayloads,
             appFilterItems = appFilterItems,
         )
 
@@ -916,21 +935,18 @@ object CompanionIconPackBuilder {
         signedApk
     }
 
-    internal fun patchApkFile(
-        sourceApk: File,
+    internal fun writeStandaloneCompanionApk(
         unsignedOutApk: File,
-        appFilterEntryPath: String,
-        selfDrawableEntryPath: String?,
-        selfDrawablePngBytes: ByteArray?,
+        versionCode: Int,
         packStyle: IconPackStyle,
         cornerPreset: IconPackCornerPreset,
         overrideStyleTag: String? = null,
         globalMaskDrawable: String? = null,
-        newDrawableNames: List<String>,
-        newLightPaths: List<String>,
-        newLightPayloads: List<ByteArray>,
-        newNightPaths: List<String?>,
-        newNightPayloads: List<ByteArray?>,
+        drawableNames: List<String>,
+        lightPaths: List<String>,
+        lightPayloads: List<ByteArray>,
+        nightPaths: List<String?>,
+        nightPayloads: List<ByteArray?>,
         appFilterItems: List<AppFilterItemEntry>,
     ) {
         val styleName = overrideStyleTag ?: packStyle.appFilterTag
@@ -946,118 +962,71 @@ object CompanionIconPackBuilder {
             globalMaskDrawable = globalMaskDrawable,
             items = appFilterItems,
         )
+        val arscBytes = buildCompanionResourcesArsc(
+            drawableNames = drawableNames,
+            lightPaths = lightPaths,
+            nightPaths = nightPaths,
+            appFilterEntryPath = APPFILTER_ENTRY_PATH,
+        )
+        val manifestBytes = buildCompanionManifestAxml(versionCode = versionCode)
 
-        ZipFile(sourceApk).use { zf ->
-            val origArscEntry = zf.getEntry("resources.arsc")
-                ?: error("sourceDir missing resources.arsc")
-            val origArscBytes = zf.getInputStream(origArscEntry).use { it.readBytes() }
-            val patchedArscBytes = patchResourcesArscWithPackDrawables(
-                origArscBytes = origArscBytes,
-                newDrawableNames = newDrawableNames,
-                newLightPaths = newLightPaths,
-                newNightPaths = newNightPaths,
-            )
-
-            val origManifestEntry = zf.getEntry("AndroidManifest.xml")
-                ?: error("sourceDir missing AndroidManifest.xml")
-            val origManifestBytes = zf.getInputStream(origManifestEntry).use { it.readBytes() }
-            val patchedManifestBytes = bumpBinaryManifestVersionCode(origManifestBytes)
-
-            FileOutputStream(unsignedOutApk).use { fos ->
-                val counting = CountingOutputStream(fos)
-                ZipOutputStream(counting).use { zos ->
-                    // 1. 4-byte aligned STORED resources.arsc
-                    putStoredAlignedBytes(zos, counting, "resources.arsc", patchedArscBytes, alignment = 4)
-                    // 2. Updated AndroidManifest.xml (+1 versionCode for cache invalidation)
-                    putDeflatedBytes(zos, "AndroidManifest.xml", patchedManifestBytes)
-                    // 3. Binary AXML @xml/appfilter (read by ColorOS OplusIconPackManager & UXDesign)
-                    putDeflatedBytes(zos, appFilterEntryPath, appFilterAxmlBytes)
-                    // 4. Plain UTF-8 assets/appfilter.xml (read by OplusIconPackUtil & third-party launchers)
-                    putDeflatedBytes(zos, "assets/appfilter.xml", appFilterUtf8Bytes)
-                    // 5. Optional updated self placeholder icon PNG
-                    if (selfDrawableEntryPath != null && selfDrawablePngBytes != null) {
-                        putStoredAlignedBytes(zos, counting, selfDrawableEntryPath, selfDrawablePngBytes, alignment = 4)
-                    }
-
-                    // 6. Copy all remaining entries from sourceApk preserving 16KB .so alignment & META-INF/services
-                    val entries = zf.entries()
-                    val copyBuf = ByteArray(65_536)
-                    while (entries.hasMoreElements()) {
-                        val e = entries.nextElement()
-                        val name = e.name
-                        if (shouldSkipSourceZipEntry(name, appFilterEntryPath, selfDrawableEntryPath)) continue
-
-                        if (e.method == ZipEntry.STORED) {
-                            val align = if (name.endsWith(".so")) 16384 else 4
-                            zf.getInputStream(e).use { input ->
-                                putStoredAlignedStream(
-                                    zos = zos,
-                                    counting = counting,
-                                    name = name,
-                                    size = e.size,
-                                    crc = e.crc,
-                                    input = input,
-                                    alignment = align,
-                                    buffer = copyBuf,
-                                )
-                            }
-                        } else {
-                            val rawBytes = zf.getInputStream(e).use { it.readBytes() }
-                            putDeflatedBytes(zos, name, rawBytes)
-                        }
-                    }
-
-                    // 7. Append newly generated STORED 4-byte aligned Day (nodpi) & optional Night (night-nodpi) drawables
-                    for (i in newLightPaths.indices) {
-                        putStoredAlignedBytes(
-                            zos = zos,
-                            counting = counting,
-                            name = newLightPaths[i],
-                            data = newLightPayloads[i],
-                            alignment = 4,
-                        )
-                    }
-                    for (i in newNightPaths.indices) {
-                        val nightPath = newNightPaths[i] ?: continue
-                        val nightData = newNightPayloads[i] ?: continue
-                        putStoredAlignedBytes(
-                            zos = zos,
-                            counting = counting,
-                            name = nightPath,
-                            data = nightData,
-                            alignment = 4,
-                        )
-                    }
+        FileOutputStream(unsignedOutApk).use { fos ->
+            val counting = CountingOutputStream(fos)
+            ZipOutputStream(counting).use { zos ->
+                // 1. 4-byte aligned STORED resources.arsc (mandatory on Android 11+)
+                putStoredAlignedBytes(zos, counting, "resources.arsc", arscBytes, alignment = 4)
+                // 2. Binary AXML AndroidManifest.xml (io.github.zopulus.cosicons.pack, hasCode=false)
+                putDeflatedBytes(zos, "AndroidManifest.xml", manifestBytes)
+                // 3. Binary AXML @xml/appfilter (read by ColorOS OplusIconPackManager & UXDesign)
+                putDeflatedBytes(zos, APPFILTER_ENTRY_PATH, appFilterAxmlBytes)
+                // 4. Plain UTF-8 assets/appfilter.xml (read by OplusIconPackUtil & third-party launchers)
+                putDeflatedBytes(zos, "assets/appfilter.xml", appFilterUtf8Bytes)
+                // 5. STORED 4-byte aligned Day (nodpi) & optional Night (night-nodpi) drawables
+                for (i in lightPaths.indices) {
+                    putStoredAlignedBytes(
+                        zos = zos,
+                        counting = counting,
+                        name = lightPaths[i],
+                        data = lightPayloads[i],
+                        alignment = 4,
+                    )
+                }
+                for (i in nightPaths.indices) {
+                    val nightPath = nightPaths[i] ?: continue
+                    val nightData = nightPayloads[i] ?: continue
+                    putStoredAlignedBytes(
+                        zos = zos,
+                        counting = counting,
+                        name = nightPath,
+                        data = nightData,
+                        alignment = 4,
+                    )
                 }
             }
         }
     }
 
-    private fun isDynamicPackDrawablePath(path: String): Boolean =
-        path.startsWith(DYNAMIC_LIGHT_PATH_PREFIX) || path.startsWith(DYNAMIC_NIGHT_PATH_PREFIX)
+    fun hasInstalledPackSignatureMismatch(context: Context): Boolean {
+        val pm = context.packageManager
+        val pkgInfo = runCatching {
+            pm.getPackageInfo(COMPANION_PACK_PACKAGE, PackageManager.GET_SIGNING_CERTIFICATES)
+        }.getOrNull() ?: return false
+        val signingInfo = pkgInfo.signingInfo ?: return false
+        val installedSigners = (if (signingInfo.hasMultipleSigners()) {
+            signingInfo.apkContentsSigners
+        } else {
+            signingInfo.signingCertificateHistory
+        }) ?: return false
+        if (installedSigners.isEmpty()) return false
+        val localDer = runCatching { getOrCreateLocalPackSigner(context).second }.getOrNull() ?: return false
+        return installedSigners.none { it.toByteArray().contentEquals(localDer) }
+    }
 
-    private fun shouldSkipSourceZipEntry(
-        name: String,
-        appFilterEntryPath: String,
-        selfDrawableEntryPath: String?,
-    ): Boolean {
-        if (name == "resources.arsc" ||
-            name == "AndroidManifest.xml" ||
-            name == appFilterEntryPath ||
-            name == "assets/appfilter.xml"
-        ) return true
-        if (selfDrawableEntryPath != null && name == selfDrawableEntryPath) return true
-        if (isDynamicPackDrawablePath(name)) return true
-        if (name.startsWith("META-INF/")) {
-            if (name == "META-INF/MANIFEST.MF" ||
-                name.endsWith(".SF") ||
-                name.endsWith(".RSA") ||
-                name.endsWith(".DSA") ||
-                name.endsWith(".EC") ||
-                name.startsWith("META-INF/com/android/build/")
-            ) return true
+    fun launchUninstallCompanionPack(context: Context) {
+        val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$COMPANION_PACK_PACKAGE")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return false
+        context.startActivity(intent)
     }
 
     fun openUnknownSourcesPermissionSettings(context: Context) {
@@ -1073,8 +1042,7 @@ object CompanionIconPackBuilder {
     fun launchApkInstaller(context: Context, apkFile: File) {
         context.getSharedPreferences("monet_prefs", Context.MODE_PRIVATE)
             .edit()
-            .putLong("pending_self_pack_toast_at_ms", System.currentTimeMillis())
-            .remove("pending_self_pack_toast")
+            .putLong("pending_pack_install_toast_at_ms", System.currentTimeMillis())
             .apply()
         val uri = FileProvider.getUriForFile(
             context,
@@ -1423,287 +1391,397 @@ object CompanionIconPackBuilder {
         out.write(buf.array())
     }
 
-    internal fun bumpBinaryManifestVersionCode(manifestBytes: ByteArray): ByteArray {
-        val copy = manifestBytes.copyOf()
-        val buf = ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN)
-        if (copy.size < 16 || (buf.getShort(0).toInt() and 0xFFFF) != 0x0003) return copy
+    private data class TypedAxmlAttr(
+        val nsIdx: Int,
+        val nameIdx: Int,
+        val rawStrIdx: Int,
+        val dataType: Int,
+        val data: Int,
+    )
 
-        var pos = (buf.getShort(2).toInt() and 0xFFFF)
-        var versionCodeAttrStringIdx = -1
-        while (pos + 8 <= copy.size) {
-            val type = buf.getShort(pos).toInt() and 0xFFFF
-            val hdrSize = buf.getShort(pos + 2).toInt() and 0xFFFF
-            val chunkSize = buf.getInt(pos + 4)
-            if (chunkSize <= 0 || pos + chunkSize > copy.size) break
-
-            if (type == 0x0180) { // RES_XML_RESOURCE_MAP_TYPE
-                val count = (chunkSize - hdrSize) / 4
-                for (i in 0 until count) {
-                    if (buf.getInt(pos + hdrSize + i * 4) == ANDROID_ATTR_VERSION_CODE) {
-                        versionCodeAttrStringIdx = i
-                        break
-                    }
-                }
-            } else if (type == 0x0102 && versionCodeAttrStringIdx >= 0) { // First START_ELEMENT = <manifest>
-                val attrStart = buf.getShort(pos + 24).toInt() and 0xFFFF
-                val attrSize = buf.getShort(pos + 26).toInt() and 0xFFFF
-                val attrCount = buf.getShort(pos + 28).toInt() and 0xFFFF
-                for (a in 0 until attrCount) {
-                    val aOff = pos + 16 + attrStart + a * attrSize
-                    if (aOff + 20 > copy.size) break
-                    val aNameIdx = buf.getInt(aOff + 4)
-                    val dataType = copy[aOff + 15].toInt() and 0xFF
-                    if (aNameIdx == versionCodeAttrStringIdx && dataType == 0x10) {
-                        val curVer = buf.getInt(aOff + 16)
-                        buf.putInt(aOff + 16, (curVer + 1).coerceAtLeast(1))
-                        return copy
-                    }
-                }
-                break
-            }
-            pos += chunkSize
+    private fun writeTypedAxmlStartElement(
+        out: ByteArrayOutputStream,
+        lineNo: Int,
+        nameIdx: Int,
+        attrs: List<TypedAxmlAttr>,
+    ) {
+        val chunkSize = 36 + 20 * attrs.size
+        val buf = ByteBuffer.allocate(chunkSize).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putShort(0x0102) // RES_XML_START_ELEMENT_TYPE
+        buf.putShort(16)
+        buf.putInt(chunkSize)
+        buf.putInt(lineNo)
+        buf.putInt(-1)       // comment
+        buf.putInt(-1)       // ns
+        buf.putInt(nameIdx)
+        buf.putShort(20)     // attributeStart
+        buf.putShort(20)     // attributeSize
+        buf.putShort(attrs.size.toShort())
+        buf.putShort(0)      // idIndex
+        buf.putShort(0)      // classIndex
+        buf.putShort(0)      // styleIndex
+        for (a in attrs) {
+            buf.putInt(a.nsIdx)
+            buf.putInt(a.nameIdx)
+            buf.putInt(a.rawStrIdx)
+            buf.putShort(8)
+            buf.put(0)
+            buf.put(a.dataType.toByte())
+            buf.putInt(a.data)
         }
-        return copy
+        out.write(buf.array())
+    }
+
+    private fun writeAxmlNamespaceChunk(
+        out: ByteArrayOutputStream,
+        isStart: Boolean,
+        lineNo: Int,
+        prefixIdx: Int,
+        uriIdx: Int,
+    ) {
+        val buf = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putShort((if (isStart) 0x0100 else 0x0101).toShort())
+        buf.putShort(16)
+        buf.putInt(24)
+        buf.putInt(lineNo)
+        buf.putInt(-1)
+        buf.putInt(prefixIdx)
+        buf.putInt(uriIdx)
+        out.write(buf.array())
+    }
+
+    /**
+     * Builds a complete binary `AndroidManifest.xml` (AXML) for the code-less standalone
+     * companion icon pack ([COMPANION_PACK_PACKAGE]) with ColorOS / ADW / Nova / Go icon-pack
+     * discovery `<intent-filter>`s and `<meta-data android:name="com.novalauncher.THEME" android:resource="@xml/appfilter" />`
+     * (without `CATEGORY_LAUNCHER`, so no duplicate desktop launcher icon is added).
+     */
+    internal fun buildCompanionManifestAxml(versionCode: Int): ByteArray {
+        // Indices 0..10 map 1:1 to RES_XML_RESOURCE_MAP_TYPE in strictly ascending resource ID order:
+        val attrResMap = intArrayOf(
+            0x01010001, // [0] label
+            0x01010002, // [1] icon
+            0x01010003, // [2] name
+            0x0101000c, // [3] hasCode
+            0x01010010, // [4] exported
+            0x01010025, // [5] resource
+            0x0101020c, // [6] minSdkVersion
+            0x0101021b, // [7] versionCode
+            0x0101021c, // [8] versionName
+            0x01010270, // [9] targetSdkVersion
+            0x0101052c, // [10] roundIcon
+        )
+        val strings = ArrayList<String>(36)
+        strings.addAll(
+            listOf(
+                "label",
+                "icon",
+                "name",
+                "hasCode",
+                "exported",
+                "resource",
+                "minSdkVersion",
+                "versionCode",
+                "versionName",
+                "targetSdkVersion",
+                "roundIcon",
+            ),
+        )
+        fun addStr(s: String): Int {
+            val existing = strings.indexOf(s)
+            if (existing >= 0 && existing >= attrResMap.size) return existing
+            strings.add(s)
+            return strings.lastIndex
+        }
+
+        val idxAndroidPrefix = addStr("android")
+        val idxAndroidUri = addStr("http://schemas.android.com/apk/res/android")
+        val idxAttrPackage = addStr("package")
+        val idxTagManifest = addStr("manifest")
+        val idxTagUsesSdk = addStr("uses-sdk")
+        val idxTagApplication = addStr("application")
+        val idxTagActivity = addStr("activity")
+        val idxTagIntentFilter = addStr("intent-filter")
+        val idxTagAction = addStr("action")
+        val idxTagCategory = addStr("category")
+        val idxTagMetaData = addStr("meta-data")
+
+        val idxValPkg = addStr(COMPANION_PACK_PACKAGE)
+        val idxValVerName = addStr(AppUpdateChecker.APP_VERSION_DISPLAY)
+        val idxValLabel = addStr(COMPANION_PACK_LABEL)
+        val idxValActivityCls = addStr("android.app.Activity")
+        val idxValAdwThemes = addStr("org.adw.launcher.THEMES")
+        val idxValCatDefault = addStr("android.intent.category.DEFAULT")
+        val idxValNovaTheme = addStr("com.novalauncher.THEME")
+        val idxValCatNovaPicker = addStr("com.novalauncher.category.CUSTOM_ICON_PICKER")
+        val idxValGoTheme = addStr("com.gau.go.launcherex.theme")
+
+        val stringPoolBytes = buildUtf16StringPoolChunk(strings)
+        val resMapSize = 8 + attrResMap.size * 4
+        val resMapBytes = ByteBuffer.allocate(resMapSize).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(0x0180) // RES_XML_RESOURCE_MAP_TYPE
+            putShort(8)
+            putInt(resMapSize)
+            for (rid in attrResMap) putInt(rid)
+        }.array()
+
+        fun strAttr(ns: Int, nameIdx: Int, strIdx: Int) =
+            TypedAxmlAttr(ns, nameIdx, strIdx, 0x03, strIdx)
+        fun intAttr(ns: Int, nameIdx: Int, value: Int) =
+            TypedAxmlAttr(ns, nameIdx, -1, 0x10, value)
+        fun boolAttr(ns: Int, nameIdx: Int, value: Boolean) =
+            TypedAxmlAttr(ns, nameIdx, -1, 0x12, if (value) -1 else 0)
+        fun refAttr(ns: Int, nameIdx: Int, resId: Int) =
+            TypedAxmlAttr(ns, nameIdx, -1, 0x01, resId)
+
+        val nodes = ByteArrayOutputStream(1536)
+        var line = 2
+        writeAxmlNamespaceChunk(nodes, isStart = true, lineNo = line, prefixIdx = idxAndroidPrefix, uriIdx = idxAndroidUri)
+
+        val lineManifest = line++
+        writeTypedAxmlStartElement(
+            out = nodes,
+            lineNo = lineManifest,
+            nameIdx = idxTagManifest,
+            attrs = listOf(
+                intAttr(idxAndroidUri, 7, versionCode),
+                strAttr(idxAndroidUri, 8, idxValVerName),
+                strAttr(-1, idxAttrPackage, idxValPkg),
+            ),
+        )
+
+        val lineSdk = line++
+        writeTypedAxmlStartElement(
+            out = nodes,
+            lineNo = lineSdk,
+            nameIdx = idxTagUsesSdk,
+            attrs = listOf(
+                intAttr(idxAndroidUri, 6, 33),
+                intAttr(idxAndroidUri, 9, 36),
+            ),
+        )
+        writeAxmlEndElement(nodes, lineSdk, idxTagUsesSdk)
+
+        val lineApp = line++
+        writeTypedAxmlStartElement(
+            out = nodes,
+            lineNo = lineApp,
+            nameIdx = idxTagApplication,
+            attrs = listOf(
+                strAttr(idxAndroidUri, 0, idxValLabel),
+                refAttr(idxAndroidUri, 1, RES_ID_PACK_LOGO),
+                boolAttr(idxAndroidUri, 3, false),
+                refAttr(idxAndroidUri, 10, RES_ID_PACK_LOGO),
+            ),
+        )
+
+        val lineAct = line++
+        writeTypedAxmlStartElement(
+            out = nodes,
+            lineNo = lineAct,
+            nameIdx = idxTagActivity,
+            attrs = listOf(
+                strAttr(idxAndroidUri, 0, idxValLabel),
+                refAttr(idxAndroidUri, 1, RES_ID_PACK_LOGO),
+                strAttr(idxAndroidUri, 2, idxValActivityCls),
+                boolAttr(idxAndroidUri, 4, true),
+            ),
+        )
+
+        fun emitIntentFilter(actionIdx: Int, categoryIndices: List<Int>) {
+            val lIf = line++
+            writeTypedAxmlStartElement(nodes, lIf, idxTagIntentFilter, emptyList())
+            val lAct = line++
+            writeTypedAxmlStartElement(nodes, lAct, idxTagAction, listOf(strAttr(idxAndroidUri, 2, actionIdx)))
+            writeAxmlEndElement(nodes, lAct, idxTagAction)
+            for (cIdx in categoryIndices) {
+                val lCat = line++
+                writeTypedAxmlStartElement(nodes, lCat, idxTagCategory, listOf(strAttr(idxAndroidUri, 2, cIdx)))
+                writeAxmlEndElement(nodes, lCat, idxTagCategory)
+            }
+            writeAxmlEndElement(nodes, lIf, idxTagIntentFilter)
+        }
+
+        emitIntentFilter(idxValAdwThemes, listOf(idxValCatDefault))
+        emitIntentFilter(idxValNovaTheme, listOf(idxValCatNovaPicker, idxValCatDefault))
+        emitIntentFilter(idxValGoTheme, listOf(idxValCatDefault))
+        writeAxmlEndElement(nodes, lineAct, idxTagActivity)
+
+        val lineMeta = line++
+        writeTypedAxmlStartElement(
+            out = nodes,
+            lineNo = lineMeta,
+            nameIdx = idxTagMetaData,
+            attrs = listOf(
+                strAttr(idxAndroidUri, 2, idxValNovaTheme),
+                refAttr(idxAndroidUri, 5, RES_ID_APPFILTER_XML),
+            ),
+        )
+        writeAxmlEndElement(nodes, lineMeta, idxTagMetaData)
+
+        writeAxmlEndElement(nodes, lineApp, idxTagApplication)
+        writeAxmlEndElement(nodes, lineManifest, idxTagManifest)
+        writeAxmlNamespaceChunk(nodes, isStart = false, lineNo = line, prefixIdx = idxAndroidPrefix, uriIdx = idxAndroidUri)
+
+        val nodesBytes = nodes.toByteArray()
+        val totalSize = 8 + stringPoolBytes.size + resMapBytes.size + nodesBytes.size
+        return ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(0x0003) // RES_XML_TYPE
+            putShort(8)
+            putInt(totalSize)
+            put(stringPoolBytes)
+            put(resMapBytes)
+            put(nodesBytes)
+        }.array()
     }
 
     // -----------------------------------------------------------------------
-    // Lossless ID-Preserving resources.arsc Dynamic Drawable Appender
+    // Standalone resources.arsc Builder (0x7f01xxxx drawables + 0x7f020000 @xml/appfilter)
     // -----------------------------------------------------------------------
 
-    internal fun patchResourcesArscWithPackDrawables(
-        origArscBytes: ByteArray,
-        newDrawableNames: List<String>,
-        newLightPaths: List<String>,
-        newNightPaths: List<String?>,
+    internal fun buildCompanionResourcesArsc(
+        drawableNames: List<String>,
+        lightPaths: List<String>,
+        nightPaths: List<String?>,
+        appFilterEntryPath: String,
     ): ByteArray {
-        require(newDrawableNames.size == newLightPaths.size && newDrawableNames.size == newNightPaths.size)
-        val nNew = newDrawableNames.size
-        val buf = ByteBuffer.wrap(origArscBytes).order(ByteOrder.LITTLE_ENDIAN)
-        check((buf.getShort(0).toInt() and 0xFFFF) == 0x0002) { "Invalid resources.arsc header" }
-        val tableHdrSize = buf.getShort(2).toInt() and 0xFFFF
-        val pkgCount = buf.getInt(8)
-
-        // 1. Decode Global String Pool (chunk at tableHdrSize)
-        val globalPoolOffset = tableHdrSize
-        check((buf.getShort(globalPoolOffset).toInt() and 0xFFFF) == 0x0001) { "Missing global string pool" }
-        val globalPoolSize = buf.getInt(globalPoolOffset + 4)
-        val globalStrings = decodeResStringPool(origArscBytes, globalPoolOffset).toMutableList()
-        while (globalStrings.isNotEmpty() && isDynamicPackDrawablePath(globalStrings.last())) {
-            globalStrings.removeAt(globalStrings.lastIndex)
-        }
-        val lightGlobalIndices = IntArray(nNew)
-        for (i in 0 until nNew) {
+        require(drawableNames.size == lightPaths.size && drawableNames.size == nightPaths.size)
+        val nDrawables = drawableNames.size
+        val globalStrings = ArrayList<String>(nDrawables * 2 + 2)
+        val lightGlobalIndices = IntArray(nDrawables)
+        for (i in 0 until nDrawables) {
             lightGlobalIndices[i] = globalStrings.size
-            globalStrings.add(newLightPaths[i])
+            globalStrings.add(lightPaths[i])
         }
-        val nightGlobalIndices = IntArray(nNew) { -1 }
+        val nightGlobalIndices = IntArray(nDrawables) { -1 }
         var hasAnyNightDrawable = false
-        for (i in 0 until nNew) {
-            val np = newNightPaths[i]
+        for (i in 0 until nDrawables) {
+            val np = nightPaths[i]
             if (np != null) {
                 nightGlobalIndices[i] = globalStrings.size
                 globalStrings.add(np)
                 hasAnyNightDrawable = true
             }
         }
-        val rebuiltGlobalPool = buildUtf16StringPoolChunk(globalStrings)
+        val appFilterGlobalIdx = globalStrings.size
+        globalStrings.add(appFilterEntryPath)
+        val globalPoolBytes = buildUtf16StringPoolChunk(globalStrings)
 
-        // 2. Patch ResTable_package (0x0200)
-        val pkgOffset = globalPoolOffset + globalPoolSize
-        check((buf.getShort(pkgOffset).toInt() and 0xFFFF) == 0x0200) { "Missing ResTable_package" }
-        val pkgHdrSize = buf.getShort(pkgOffset + 2).toInt() and 0xFFFF
-        val pkgOrigSize = buf.getInt(pkgOffset + 4)
-        val trailingBytesAfterPkg = origArscBytes.copyOfRange(pkgOffset + pkgOrigSize, origArscBytes.size)
-
-        val typeStringsRel = buf.getInt(pkgOffset + 268)
-        val keyStringsRel = buf.getInt(pkgOffset + 276)
-        val typeStringsAbs = pkgOffset + typeStringsRel
-        val typeStringsSize = buf.getInt(typeStringsAbs + 4)
-        val typeStringsRaw = origArscBytes.copyOfRange(typeStringsAbs, typeStringsAbs + typeStringsSize)
-        val typeNames = decodeResStringPool(origArscBytes, typeStringsAbs)
-        val drawableTypeId = typeNames.indexOf("drawable") + 1
-        check(drawableTypeId > 0) { "Package missing drawable resource type" }
-
-        val keyStringsAbs = pkgOffset + keyStringsRel
-        val keyStringsSize = buf.getInt(keyStringsAbs + 4)
-        val keyStrings = decodeResStringPool(origArscBytes, keyStringsAbs).toMutableList()
-        while (keyStrings.isNotEmpty() && keyStrings.last().startsWith(DYNAMIC_DRAWABLE_PREFIX)) {
-            keyStrings.removeAt(keyStrings.lastIndex)
+        val typeStringsBytes = buildUtf16StringPoolChunk(listOf("drawable", "xml"))
+        val keyStrings = ArrayList<String>(nDrawables + 1).apply {
+            addAll(drawableNames)
+            add("appfilter")
         }
-        val firstNewKeyIdx = keyStrings.size
-        keyStrings.addAll(newDrawableNames)
-        val rebuiltKeyPool = buildUtf16StringPoolChunk(keyStrings)
+        val appFilterKeyIdx = nDrawables
+        val keyStringsBytes = buildUtf16StringPoolChunk(keyStrings)
 
-        // 3. Scan subchunks after keyStrings to determine baseDrawableEntryCount (idempotent across re-patches)
-        val subStartAbs = keyStringsAbs + keyStringsSize
-        val pkgEndAbs = pkgOffset + pkgOrigSize
-        var baseDrawableEntries = -1
-        var foundInjectedBase = false
-        var scanPos = subStartAbs
-        while (scanPos + 8 <= pkgEndAbs) {
-            val st = buf.getShort(scanPos).toInt() and 0xFFFF
-            val sh = buf.getShort(scanPos + 2).toInt() and 0xFFFF
-            val sc = buf.getInt(scanPos + 4)
-            if (sc <= 0 || scanPos + sc > pkgEndAbs) break
-            val tid = origArscBytes[scanPos + 8].toInt() and 0xFF
-            if (tid == drawableTypeId) {
-                if (st == 0x0202 && baseDrawableEntries < 0) {
-                    baseDrawableEntries = buf.getInt(scanPos + 12)
-                } else if (st == 0x0201 && !foundInjectedBase && isInjectedPackDrawableTypeChunk(buf, scanPos, sh, firstNewKeyIdx)) {
-                    val entryCount = buf.getInt(scanPos + 12)
-                    for (i in 0 until entryCount) {
-                        if (buf.getInt(scanPos + sh + i * 4) != -1) {
-                            baseDrawableEntries = i
-                            foundInjectedBase = true
-                            break
-                        }
-                    }
+        val subChunksOut = ByteArrayOutputStream(nDrawables * 72 + 512)
+        // Type 1: drawable (0x7f010000 ..)
+        val drawableSpecSize = 16 + nDrawables * 4
+        subChunksOut.write(
+            ByteBuffer.allocate(drawableSpecSize).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putShort(0x0202) // RES_TABLE_TYPE_SPEC_TYPE
+                putShort(16)
+                putInt(drawableSpecSize)
+                put(1)           // typeId = 1 (drawable)
+                put(0)
+                putShort(0)
+                putInt(nDrawables)
+                for (i in 0 until nDrawables) {
+                    putInt(if (nightGlobalIndices[i] >= 0) SPEC_PUBLIC_UI_MODE else SPEC_PUBLIC)
                 }
-            }
-            scanPos += sc
-        }
-        check(baseDrawableEntries >= 0) { "Missing drawable typeSpec" }
-
-        // 4. Rebuild subchunks with exact baseDrawableEntries + newDrawableNames.size
-        val targetDrawableEntries = baseDrawableEntries + nNew
-        val subChunksOut = ByteArrayOutputStream(pkgOrigSize + nNew * 72 + 512)
-
-        var lastNonInjectedDrawableChunkPos = -1
-        scanPos = subStartAbs
-        while (scanPos + 8 <= pkgEndAbs) {
-            val st = buf.getShort(scanPos).toInt() and 0xFFFF
-            val sh = buf.getShort(scanPos + 2).toInt() and 0xFFFF
-            val sc = buf.getInt(scanPos + 4)
-            if (sc <= 0 || scanPos + sc > pkgEndAbs) break
-            val tid = origArscBytes[scanPos + 8].toInt() and 0xFF
-            if (tid == drawableTypeId && !(st == 0x0201 && isInjectedPackDrawableTypeChunk(buf, scanPos, sh, firstNewKeyIdx))) {
-                lastNonInjectedDrawableChunkPos = scanPos
-            }
-            scanPos += sc
+            }.array(),
+        )
+        subChunksOut.write(
+            buildInjectedDrawableTypeChunk(
+                drawableTypeId = 1,
+                baseEntries = 0,
+                nNew = nDrawables,
+                firstNewKeyIdx = 0,
+                globalIndices = lightGlobalIndices,
+                isNight = false,
+            ),
+        )
+        if (hasAnyNightDrawable) {
+            subChunksOut.write(
+                buildInjectedDrawableTypeChunk(
+                    drawableTypeId = 1,
+                    baseEntries = 0,
+                    nNew = nDrawables,
+                    firstNewKeyIdx = 0,
+                    globalIndices = nightGlobalIndices,
+                    isNight = true,
+                ),
+            )
         }
 
-        scanPos = subStartAbs
-        while (scanPos + 8 <= pkgEndAbs) {
-            val st = buf.getShort(scanPos).toInt() and 0xFFFF
-            val sh = buf.getShort(scanPos + 2).toInt() and 0xFFFF
-            val sc = buf.getInt(scanPos + 4)
-            if (sc <= 0 || scanPos + sc > pkgEndAbs) break
-            val tid = origArscBytes[scanPos + 8].toInt() and 0xFF
-
-            if (tid == drawableTypeId && st == 0x0202) {
-                // Resize ResTable_typeSpec to targetDrawableEntries; only set CONFIG_UI_MODE when a night variant exists
-                val newSpecSize = sh + targetDrawableEntries * 4
-                val specBuf = ByteBuffer.allocate(newSpecSize).order(ByteOrder.LITTLE_ENDIAN)
-                specBuf.put(origArscBytes, scanPos, sh)
-                specBuf.putInt(4, newSpecSize)
-                specBuf.putInt(12, targetDrawableEntries)
-                for (i in 0 until baseDrawableEntries) {
-                    specBuf.putInt(buf.getInt(scanPos + sh + i * 4))
-                }
-                for (i in 0 until nNew) {
-                    specBuf.putInt(if (nightGlobalIndices[i] >= 0) SPEC_PUBLIC_UI_MODE else SPEC_PUBLIC)
-                }
-                subChunksOut.write(specBuf.array())
-            } else if (tid == drawableTypeId && st == 0x0201) {
-                if (!isInjectedPackDrawableTypeChunk(buf, scanPos, sh, firstNewKeyIdx)) {
-                    val origEntriesStart = buf.getInt(scanPos + 16)
-                    val payloadBytesLen = sc - origEntriesStart
-                    val newEntriesStart = sh + targetDrawableEntries * 4
-                    val newTypeSize = newEntriesStart + payloadBytesLen
-                    val typeBuf = ByteBuffer.allocate(newTypeSize).order(ByteOrder.LITTLE_ENDIAN)
-                    typeBuf.put(origArscBytes, scanPos, sh)
-                    typeBuf.putInt(4, newTypeSize)
-                    typeBuf.putInt(12, targetDrawableEntries)
-                    typeBuf.putInt(16, newEntriesStart)
-                    for (i in 0 until baseDrawableEntries) {
-                        typeBuf.putInt(buf.getInt(scanPos + sh + i * 4))
-                    }
-                    repeat(nNew) { typeBuf.putInt(-1) }
-                    typeBuf.put(origArscBytes, scanPos + origEntriesStart, payloadBytesLen)
-                    subChunksOut.write(typeBuf.array())
-                }
-            } else {
-                subChunksOut.write(origArscBytes, scanPos, sc)
-            }
-
-            if (scanPos == lastNonInjectedDrawableChunkPos && nNew > 0) {
-                // Default / Light mode chunk (drawable-nodpi)
-                subChunksOut.write(
-                    buildInjectedDrawableTypeChunk(
-                        drawableTypeId = drawableTypeId,
-                        baseEntries = baseDrawableEntries,
-                        nNew = nNew,
-                        firstNewKeyIdx = firstNewKeyIdx,
-                        globalIndices = lightGlobalIndices,
-                        isNight = false,
-                    ),
-                )
-                // Dark mode chunk (drawable-night-nodpi) — emitted only when distinct night drawables exist (Monet)
-                if (hasAnyNightDrawable) {
-                    subChunksOut.write(
-                        buildInjectedDrawableTypeChunk(
-                            drawableTypeId = drawableTypeId,
-                            baseEntries = baseDrawableEntries,
-                            nNew = nNew,
-                            firstNewKeyIdx = firstNewKeyIdx,
-                            globalIndices = nightGlobalIndices,
-                            isNight = true,
-                        ),
-                    )
-                }
-            }
-            scanPos += sc
-        }
+        // Type 2: xml (0x7f020000 = @xml/appfilter)
+        subChunksOut.write(
+            ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putShort(0x0202) // RES_TABLE_TYPE_SPEC_TYPE
+                putShort(16)
+                putInt(20)
+                put(2)           // typeId = 2 (xml)
+                put(0)
+                putShort(0)
+                putInt(1)
+                putInt(SPEC_PUBLIC)
+            }.array(),
+        )
+        subChunksOut.write(
+            ByteBuffer.allocate(104).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putShort(0x0201) // RES_TABLE_TYPE_TYPE
+                putShort(84)     // 20 + 64-byte ResTable_config
+                putInt(104)      // 84 + 4 + 16
+                put(2)           // typeId = 2 (xml)
+                put(0)
+                putShort(0)
+                putInt(1)        // entryCount = 1
+                putInt(88)       // entriesStart = 84 + 4
+                val cfgPos = position()
+                putInt(64)       // ResTable_config.size = 64 (all-zero default config)
+                position(cfgPos + 64)
+                putInt(0)        // offset[0] = 0
+                putShort(8)
+                putShort(0x0004) // FLAG_PUBLIC
+                putInt(appFilterKeyIdx)
+                putShort(8)
+                put(0)
+                put(0x03)        // TYPE_STRING
+                putInt(appFilterGlobalIdx)
+            }.array(),
+        )
 
         val subChunksBytes = subChunksOut.toByteArray()
-        val newPkgSize = pkgHdrSize + typeStringsRaw.size + rebuiltKeyPool.size + subChunksBytes.size
-        val pkgBuf = ByteBuffer.allocate(newPkgSize).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put(origArscBytes, pkgOffset, pkgHdrSize)
-            putInt(4, newPkgSize)
-            putInt(268, pkgHdrSize)                           // typeStrings offset
-            putInt(276, pkgHdrSize + typeStringsRaw.size)     // keyStrings offset
-            putInt(280, keyStrings.size)                      // lastPublicKey
-            position(pkgHdrSize)
-            put(typeStringsRaw)
-            put(rebuiltKeyPool)
+        val pkgHdrSize = 288
+        val pkgSize = pkgHdrSize + typeStringsBytes.size + keyStringsBytes.size + subChunksBytes.size
+        val pkgBytes = ByteBuffer.allocate(pkgSize).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(0x0200) // RES_TABLE_PACKAGE_TYPE
+            putShort(pkgHdrSize.toShort())
+            putInt(pkgSize)
+            putInt(0x7f)     // packageId = 0x7f
+            val nameUtf16 = COMPANION_PACK_PACKAGE.toByteArray(Charsets.UTF_16LE)
+            put(nameUtf16, 0, minOf(nameUtf16.size, 254))
+            position(268)
+            putInt(pkgHdrSize)                        // typeStrings offset
+            putInt(2)                                 // lastPublicType
+            putInt(pkgHdrSize + typeStringsBytes.size) // keyStrings offset
+            putInt(keyStrings.size)                   // lastPublicKey
+            putInt(0)                                 // typeIdOffset
+            put(typeStringsBytes)
+            put(keyStringsBytes)
             put(subChunksBytes)
         }.array()
 
-        val newTableSize = tableHdrSize + rebuiltGlobalPool.size + pkgBuf.size + trailingBytesAfterPkg.size
-        return ByteBuffer.allocate(newTableSize).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putShort(0x0002)
-            putShort(tableHdrSize.toShort())
-            putInt(newTableSize)
-            putInt(pkgCount)
-            if (tableHdrSize > 12) {
-                put(origArscBytes, 12, tableHdrSize - 12)
-            }
-            put(rebuiltGlobalPool)
-            put(pkgBuf)
-            put(trailingBytesAfterPkg)
+        val tableSize = 12 + globalPoolBytes.size + pkgBytes.size
+        return ByteBuffer.allocate(tableSize).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(0x0002) // RES_TABLE_TYPE
+            putShort(12)
+            putInt(tableSize)
+            putInt(1)        // packageCount = 1
+            put(globalPoolBytes)
+            put(pkgBytes)
         }.array()
-    }
-
-    private fun isInjectedPackDrawableTypeChunk(
-        buf: ByteBuffer,
-        chunkPos: Int,
-        hdrSize: Int,
-        firstNewKeyIdx: Int,
-    ): Boolean {
-        val flags = buf.get(chunkPos + 9).toInt() and 0xFF
-        if ((flags and 0x01) != 0) return false // not sparse
-        val entryCount = buf.getInt(chunkPos + 12)
-        val entriesStart = buf.getInt(chunkPos + 16)
-        var sawValidEntry = false
-        for (i in 0 until entryCount) {
-            val relOff = buf.getInt(chunkPos + hdrSize + i * 4)
-            if (relOff == -1) continue
-            sawValidEntry = true
-            val entryAbs = chunkPos + entriesStart + relOff
-            val keyIdx = buf.getInt(entryAbs + 4)
-            if (keyIdx < firstNewKeyIdx) return false
-        }
-        return sawValidEntry
     }
 
     private fun buildInjectedDrawableTypeChunk(
@@ -1765,49 +1843,6 @@ object CompanionIconPackBuilder {
                 putInt(gIdx)
             }
         }.array()
-    }
-
-    internal fun decodeResStringPool(data: ByteArray, poolOffset: Int): List<String> {
-        val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
-        val hdrSize = buf.getShort(poolOffset + 2).toInt() and 0xFFFF
-        val stringCount = buf.getInt(poolOffset + 8)
-        val flags = buf.getInt(poolOffset + 16)
-        val stringsStart = buf.getInt(poolOffset + 20)
-        val isUtf8 = (flags and 0x0100) != 0
-
-        val out = ArrayList<String>(stringCount)
-        for (i in 0 until stringCount) {
-            val strOff = buf.getInt(poolOffset + hdrSize + i * 4)
-            var p = poolOffset + stringsStart + strOff
-            if (isUtf8) {
-                val c0 = data[p].toInt() and 0xFF
-                p += if ((c0 and 0x80) != 0) 2 else 1
-                val b0 = data[p].toInt() and 0xFF
-                val u8Len: Int
-                if ((b0 and 0x80) != 0) {
-                    val b1 = data[p + 1].toInt() and 0xFF
-                    u8Len = ((b0 and 0x7F) shl 8) or b1
-                    p += 2
-                } else {
-                    u8Len = b0
-                    p += 1
-                }
-                out.add(String(data, p, u8Len, Charsets.UTF_8))
-            } else {
-                val c0 = buf.getShort(p).toInt() and 0xFFFF
-                val u16Len: Int
-                if ((c0 and 0x8000) != 0) {
-                    val c1 = buf.getShort(p + 2).toInt() and 0xFFFF
-                    u16Len = ((c0 and 0x7FFF) shl 16) or c1
-                    p += 4
-                } else {
-                    u16Len = c0
-                    p += 2
-                }
-                out.add(String(data, p, u16Len * 2, Charsets.UTF_16LE))
-            }
-        }
-        return out
     }
 
     private fun buildUtf16StringPoolChunk(strings: List<String>): ByteArray {
@@ -1916,35 +1951,6 @@ object CompanionIconPackBuilder {
         zos.closeEntry()
     }
 
-    private fun putStoredAlignedStream(
-        zos: ZipOutputStream,
-        counting: CountingOutputStream,
-        name: String,
-        size: Long,
-        crc: Long,
-        input: InputStream,
-        alignment: Int,
-        buffer: ByteArray,
-    ) {
-        val nameLen = name.toByteArray(Charsets.UTF_8).size
-        val entry = ZipEntry(name).apply {
-            method = ZipEntry.STORED
-            this.size = size
-            this.compressedSize = size
-            this.crc = crc
-            time = DOS_SAFE_TIMESTAMP_MS
-        }
-        val unalignedPos = counting.bytesWritten + 30L + nameLen.toLong()
-        entry.extra = buildAlignmentExtra(unalignedPos, alignment)
-        zos.putNextEntry(entry)
-        while (true) {
-            val n = input.read(buffer)
-            if (n <= 0) break
-            zos.write(buffer, 0, n)
-        }
-        zos.closeEntry()
-    }
-
     private fun putDeflatedBytes(zos: ZipOutputStream, name: String, data: ByteArray) {
         val entry = ZipEntry(name).apply {
             method = ZipEntry.DEFLATED
@@ -1953,6 +1959,132 @@ object CompanionIconPackBuilder {
         zos.putNextEntry(entry)
         zos.write(data)
         zos.closeEntry()
+    }
+
+    // -----------------------------------------------------------------------
+    // Device-Local RSA-2048 Keypair & Self-Signed X.509 Signer (Zero Embedded Private Key)
+    // -----------------------------------------------------------------------
+
+    internal fun getOrCreateLocalPackSigner(context: Context): Pair<ByteArray, ByteArray> = synchronized(signerLock) {
+        val dir = packSignerDir(context)
+        val pk8File = File(dir, "signer.pk8")
+        val derFile = File(dir, "signer.der")
+        if (pk8File.isFile && derFile.isFile) {
+            val validExisting = runCatching {
+                val pk8 = pk8File.readBytes()
+                val der = derFile.readBytes()
+                validateSignerKeyPair(pk8, der)
+                pk8 to der
+            }.getOrNull()
+            if (validExisting != null) return validExisting
+        }
+        val generated = generateLocalRsa2048PackSigner()
+        val tmpPk8 = File(dir, "signer.pk8.tmp")
+        val tmpDer = File(dir, "signer.der.tmp")
+        tmpPk8.writeBytes(generated.first)
+        tmpDer.writeBytes(generated.second)
+        if (pk8File.exists()) pk8File.delete()
+        if (derFile.exists()) derFile.delete()
+        check(tmpPk8.renameTo(pk8File)) { "保存本地图标包签名密钥失败" }
+        check(tmpDer.renameTo(derFile)) { "保存本地图标包签名证书失败" }
+        generated
+    }
+
+    private fun validateSignerKeyPair(pk8Bytes: ByteArray, derCertBytes: ByteArray) {
+        val priv = KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(pk8Bytes))
+        val cert = CertificateFactory.getInstance("X.509")
+            .generateCertificate(derCertBytes.inputStream()) as X509Certificate
+        cert.verify(cert.publicKey)
+        val probe = "cosicons-pack-signer-verify".toByteArray(Charsets.UTF_8)
+        val sig = Signature.getInstance("SHA256withRSA").run {
+            initSign(priv)
+            update(probe)
+            sign()
+        }
+        val verified = Signature.getInstance("SHA256withRSA").run {
+            initVerify(cert.publicKey)
+            update(probe)
+            verify(sig)
+        }
+        check(verified) { "本地图标包签名密钥与证书不匹配" }
+    }
+
+    internal fun generateLocalRsa2048PackSigner(): Pair<ByteArray, ByteArray> {
+        val rng = SecureRandom()
+        val kpg = KeyPairGenerator.getInstance("RSA").apply { initialize(2048, rng) }
+        val kp = kpg.generateKeyPair()
+        val pub = kp.public as RSAPublicKey
+        val pk8Bytes = kp.private.encoded
+
+        fun derWrap(tag: Int, content: ByteArray): ByteArray {
+            val len = content.size
+            val out = ByteArrayOutputStream(len + 6)
+            out.write(tag)
+            when {
+                len < 0x80 -> out.write(len)
+                len <= 0xFF -> {
+                    out.write(0x81)
+                    out.write(len)
+                }
+                len <= 0xFFFF -> {
+                    out.write(0x82)
+                    out.write((len ushr 8) and 0xFF)
+                    out.write(len and 0xFF)
+                }
+                else -> {
+                    out.write(0x83)
+                    out.write((len ushr 16) and 0xFF)
+                    out.write((len ushr 8) and 0xFF)
+                    out.write(len and 0xFF)
+                }
+            }
+            out.write(content)
+            return out.toByteArray()
+        }
+
+        fun derSeq(vararg items: ByteArray): ByteArray {
+            val b = ByteArrayOutputStream()
+            for (it in items) b.write(it)
+            return derWrap(0x30, b.toByteArray())
+        }
+
+        // AlgorithmIdentifier: sha256WithRSAEncryption (1.2.840.113549.1.1.11) + NULL
+        val sha256WithRsaOid = byteArrayOf(
+            0x06, 0x09,
+            0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x0D, 0x01, 0x01, 0x0B,
+            0x05, 0x00,
+        )
+        val algId = derWrap(0x30, sha256WithRsaOid)
+
+        val versionExplicitV3 = derWrap(0xA0, byteArrayOf(0x02, 0x01, 0x02))
+        val serialRaw = ByteArray(8).also { rng.nextBytes(it) }
+        serialRaw[0] = ((serialRaw[0].toInt() and 0x7F) or 0x01).toByte()
+        val serialInt = derWrap(0x02, serialRaw)
+
+        // RDN CN=CosIcons Companion Pack (OID 2.5.4.3 = 55 04 03)
+        val cnOid = byteArrayOf(0x06, 0x03, 0x55, 0x04, 0x03)
+        val cnVal = derWrap(0x0C, "CosIcons Companion Pack".toByteArray(Charsets.UTF_8))
+        val dnName = derSeq(derWrap(0x31, derSeq(cnOid, cnVal)))
+
+        val notBefore = derWrap(0x17, "250101000000Z".toByteArray(Charsets.US_ASCII))
+        val notAfter = derWrap(0x18, "20550101000000Z".toByteArray(Charsets.US_ASCII))
+        val validity = derSeq(notBefore, notAfter)
+
+        val spki = pub.encoded
+        val tbsCert = derSeq(versionExplicitV3, serialInt, algId, dnName, validity, dnName, spki)
+
+        val signatureBytes = Signature.getInstance("SHA256withRSA").run {
+            initSign(kp.private, rng)
+            update(tbsCert)
+            sign()
+        }
+        val sigBitStringPayload = ByteArray(signatureBytes.size + 1).also {
+            it[0] = 0
+            System.arraycopy(signatureBytes, 0, it, 1, signatureBytes.size)
+        }
+        val derCertBytes = derSeq(tbsCert, algId, derWrap(0x03, sigBitStringPayload))
+        validateSignerKeyPair(pk8Bytes, derCertBytes)
+        return pk8Bytes to derCertBytes
     }
 
     internal fun signApkV1V2V3(
@@ -1973,7 +2105,7 @@ object CompanionIconPackBuilder {
         ApkSigner.Builder(listOf(signerConfig))
             .setInputApk(inputApk)
             .setOutputApk(outputApk)
-            .setMinSdkVersion(33)
+            .setMinSdkVersion(24)
             .setV1SigningEnabled(false)
             .setV2SigningEnabled(true)
             .setV3SigningEnabled(true)
@@ -2045,22 +2177,6 @@ object CompanionIconPackBuilder {
                 hydrateMissingFromInstalled = false,
             ).getOrThrow()
         }
-    }
-
-    fun buildInitialCleanPackApk(
-        context: Context,
-        clearStage: Boolean = true,
-    ): Result<File> {
-        if (clearStage) {
-            clearPackStage(context, mode = null)
-        }
-        return buildSignedIconPackApk(
-            context = context,
-            packStyle = IconPackStyle.DARK,
-            cornerPreset = IconPackCornerPreset.ROUNDED_RECT,
-            overrideStyleTag = "INITIAL",
-            hydrateMissingFromInstalled = false,
-        )
     }
 
     // -----------------------------------------------------------------------
@@ -2139,6 +2255,16 @@ object CompanionIconPackBuilder {
                             propFile.inputStream().use { it.copyTo(zos) }
                             zos.closeEntry()
                         }
+
+                    val signerDir = packSignerDir(context)
+                    for (fn in listOf("signer.pk8", "signer.der")) {
+                        val sf = File(signerDir, fn)
+                        if (sf.isFile) {
+                            zos.putNextEntry(ZipEntry("companion_pack_signer/$fn"))
+                            sf.inputStream().use { it.copyTo(zos) }
+                            zos.closeEntry()
+                        }
+                    }
                 }
 
                 val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -2173,9 +2299,12 @@ object CompanionIconPackBuilder {
     ) {
         runCatching {
             val pm = context.packageManager
+            val packCtx = context.createPackageContext(COMPANION_PACK_PACKAGE, 0)
+            val appFilterId = packCtx.resources.getIdentifier("appfilter", "xml", COMPANION_PACK_PACKAGE)
+            if (appFilterId == 0) return
             val hidePhoneMgrTarget = PureIconScanner.isPhoneManagerTargetHiddenBehindShell(pm)
             val pkgToDrawable = HashMap<String, String>()
-            context.resources.getXml(R.xml.appfilter).use { parser ->
+            packCtx.resources.getXml(appFilterId).use { parser ->
                 var ev = parser.eventType
                 while (ev != XmlPullParser.END_DOCUMENT) {
                     if (ev == XmlPullParser.START_TAG && parser.name == "item") {
@@ -2200,13 +2329,13 @@ object CompanionIconPackBuilder {
                 }
             }
             if (pkgToDrawable.isEmpty()) return
-            val baseCfg = context.resources.configuration
-            val lightCtx = context.createConfigurationContext(
+            val baseCfg = packCtx.resources.configuration
+            val lightCtx = packCtx.createConfigurationContext(
                 Configuration(baseCfg).apply {
                     uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or Configuration.UI_MODE_NIGHT_NO
                 },
             )
-            val nightCtx = context.createConfigurationContext(
+            val nightCtx = packCtx.createConfigurationContext(
                 Configuration(baseCfg).apply {
                     uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or Configuration.UI_MODE_NIGHT_YES
                 },
@@ -2221,9 +2350,7 @@ object CompanionIconPackBuilder {
                 return out
             }
 
-            val lastApkUpdateMs = testLastApkUpdateMsOverride ?: runCatching {
-                pm.getPackageInfo(context.packageName, 0).lastUpdateTime
-            }.getOrDefault(0L)
+            val lastApkUpdateMs = resolveLastApkUpdateMs(context)
 
             fun writeRecoveredPng(bmp: Bitmap, outFile: File) {
                 writePng(bmp, outFile)
@@ -2233,7 +2360,7 @@ object CompanionIconPackBuilder {
             }
 
             for ((pkg, drawableName) in pkgToDrawable) {
-                val resId = context.resources.getIdentifier(drawableName, "drawable", context.packageName)
+                val resId = packCtx.resources.getIdentifier(drawableName, "drawable", COMPANION_PACK_PACKAGE)
                 if (resId == 0) continue
                 if (installed.packStyle.isMonet) {
                     if (File(fallbackDir, "monet/$pkg.png").isFile) continue
@@ -2304,6 +2431,8 @@ object CompanionIconPackBuilder {
         var importedDark = false
         var importedArt = false
         var importedMonet = false
+        var restoredSignerPk8: ByteArray? = null
+        var restoredSignerDer: ByteArray? = null
         val rootAllowedNames = setOf("nsd.png", "rec_night.png", "recfg.png", "recbg.png", "monochrome.png")
 
         try {
@@ -2320,6 +2449,10 @@ object CompanionIconPackBuilder {
                             props.getProperty("corner_preset")?.let { c ->
                                 restoredCorner = IconPackCornerPreset.fromStoredName(c)
                             }
+                        } else if (normName == "companion_pack_signer/signer.pk8") {
+                            restoredSignerPk8 = zis.readBytes()
+                        } else if (normName == "companion_pack_signer/signer.der") {
+                            restoredSignerDer = zis.readBytes()
                         } else {
                             val segs = normName.split('/').filter { it.isNotEmpty() && it != ".." }
                             if (segs.size >= 3 && segs[0] == "iconpack_stage") {
@@ -2358,6 +2491,19 @@ object CompanionIconPackBuilder {
                     }
                     zis.closeEntry()
                     entry = zis.nextEntry
+                }
+            }
+
+            val pk8 = restoredSignerPk8
+            val der = restoredSignerDer
+            if (pk8 != null && der != null) {
+                runCatching {
+                    validateSignerKeyPair(pk8, der)
+                    synchronized(signerLock) {
+                        val dir = packSignerDir(context)
+                        File(dir, "signer.pk8").writeBytes(pk8)
+                        File(dir, "signer.der").writeBytes(der)
+                    }
                 }
             }
 

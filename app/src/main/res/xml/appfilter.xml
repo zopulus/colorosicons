@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources cosicons_style="INITIAL" cosicons_corner="ROUNDED_RECT">
-    <item
-        component="ComponentInfo{io.github.zopulus.cosicons/io.github.zopulus.cosicons.MainActivity}"
-        drawable="ic_pack_self" />
-</resources>

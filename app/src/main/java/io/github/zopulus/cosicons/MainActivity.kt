@@ -531,7 +531,7 @@ fun CouiStudioRoot(
                 OverlayDialog(
                     show = state.showInstallPermissionDialog,
                     title = "需要安装应用权限",
-                    summary = "普通模式通过覆盖安装本应用来更新桌面图标包。请前往开启「允许来自此来源的应用」，授权返回后将自动继续更新安装。",
+                    summary = "普通模式通过安装或更新独立伴生图标包来生效桌面图标。请前往开启「允许来自此来源的应用」，授权返回后将自动继续安装。",
                     onDismissRequest = { vm.dismissInstallPermissionDialog() },
                 ) {
                     DialogButtonBar(

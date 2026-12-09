@@ -1,6 +1,4 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-import java.security.KeyStore
-import java.security.PrivateKey
 import java.util.Properties
 
 plugins {
@@ -110,7 +108,7 @@ android {
 
     androidResources {
         localeFilters += listOf("zh", "zh-rCN", "zh-rHK", "zh-rTW", "b+zh+Hans", "b+zh+Hant", "en")
-        noCompress += listOf("onnx", "pk8", "der")
+        noCompress += listOf("onnx")
     }
 
     packaging {
@@ -137,25 +135,6 @@ android {
 androidComponents {
     beforeVariants(selector().withBuildType("release")) { variantBuilder ->
         variantBuilder.hostTests[com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE]?.enable = true
-    }
-}
-
-tasks.matching { it.name == "mergeReleaseAssets" || it.name == "mergeDebugAssets" }.configureEach {
-    inputs.file(resolvedStoreFile)
-    inputs.property("signingKeyAlias", resolvedKeyAlias)
-    doLast {
-        val mergedDirs = outputs.files.files.filter { it.isDirectory }
-        val targetDir = mergedDirs.firstOrNull { it.resolve("self_signer.pk8").exists() || it.resolve("u2netp.onnx").exists() }
-            ?: mergedDirs.firstOrNull()
-        if (targetDir != null) {
-            val ks = KeyStore.getInstance(resolvedStoreFile, resolvedStorePassword.toCharArray())
-            val pk = ks.getKey(resolvedKeyAlias, resolvedKeyPassword.toCharArray()) as? PrivateKey
-                ?: error("Private key '$resolvedKeyAlias' not found in ${resolvedStoreFile.name}")
-            val cert = ks.getCertificate(resolvedKeyAlias)
-                ?: error("Certificate '$resolvedKeyAlias' not found in ${resolvedStoreFile.name}")
-            targetDir.resolve("self_signer.pk8").writeBytes(pk.encoded)
-            targetDir.resolve("self_signer.der").writeBytes(cert.encoded)
-        }
     }
 }
 

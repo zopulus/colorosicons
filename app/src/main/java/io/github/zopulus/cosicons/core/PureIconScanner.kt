@@ -774,6 +774,7 @@ object PureIconScanner {
             val ai = ri.activityInfo ?: continue
             val pkg = ai.packageName ?: continue
             if (pkg == context.packageName ||
+                pkg == CompanionIconPackBuilder.COMPANION_PACK_PACKAGE ||
                 pkg == LAUNCHER_PKG ||
                 hiddenRules.packages.contains(pkg)
             ) continue

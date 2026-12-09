@@ -29,8 +29,6 @@ replay_pid*
 .DS_Store
 Thumbs.db
 
-# Keep unified public self-signing keys required for clean builds & non-root icon pack self-update
+# Keep fallback development keystore & Gradle wrapper for out-of-the-box OSS builds
 !app/cosicons.jks
-!app/src/main/assets/self_signer.pk8
-!app/src/main/assets/self_signer.der
 !gradle/wrapper/gradle-wrapper.jar

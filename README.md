@@ -19,7 +19,7 @@
 
 在 ColorOS 系系统中开启暗色图标、ART+ 图标或莫奈取色后，未适配的应用会回退默认样式或被简单缩放，部分应用附带的促销底栏与活动角标也会残留在新图层中。
 
-**ColorOS 图标工坊（CosIcons）** 在设备端完成 APK 原始图标解析、主体分割、横幅剥离、多风格合成与 AI 重绘，同时提供 **普通模式（免 Root 自身图标包）** 与 **ROOT 模式（系统目录直写 / 刷机模块）** 两种部署方式。
+**ColorOS 图标工坊（CosIcons）** 在设备端完成 APK 原始图标解析、主体分割、横幅剥离、多风格合成与 AI 重绘，同时提供 **普通模式（免 Root 伴生图标包）** 与 **ROOT 模式（系统目录直写 / 刷机模块）** 两种部署方式。
 
 ## 界面与生成效果
 
@@ -52,12 +52,12 @@
 
 可在「设置 → 工作模式」中随时切换：
 
-- **普通模式（免 Root）**：本应用自身即为标准桌面图标包（兼容系统「图标风格」及 ADW / Nova / Go 协议）。内置二进制 `resources.arsc` 构建器与 APK v2/v3 签名引擎，直接在手机端编译并覆盖安装自身，提供 **暗色图标 / ART+ 图标 / 莫奈取色** 三种风格与全局圆角遮罩。
+- **普通模式（免 Root）**：内置二进制 AXML / `resources.arsc` 构建器与设备端本地随机生成的 RSA-2048 APK v2/v3 签名引擎，直接在手机端编译并安装无桌面图标的轻量独立伴生图标包（`io.github.zopulus.cosicons.pack`，兼容系统「图标风格」及 ADW / Nova / Go 协议），更新图标无需重启主应用且主应用零内嵌签名私钥，提供 **暗色图标 / ART+ 图标 / 莫奈取色** 三种风格与全局圆角遮罩。
 - **ROOT 模式（ColorOS 15–17）**：面向 KernelSU / APatch / Magisk 设备，支持直写 `/data/oplus/uxicons` 并仅清理 `app_icons.db` 刷新图标缓存（不改动桌面布局），兼容 ColorOS 16 `nsd.png` 与 ColorOS 17 `rec_night.png` 暗色规格、`1×2 / 2×1 / 2×2` 灵动大图标及独立刷机模块 `.zip` 导出。
 
 | 对比项 | 普通模式（免 Root） | ROOT 模式 |
 | :--- | :--- | :--- |
-| 权限要求 | 无需 Root（需允许覆盖安装自身） | KernelSU / APatch / Magisk |
+| 权限要求 | 无需 Root（需允许安装伴生图标包） | KernelSU / APatch / Magisk |
 | 适用系统 | Android 13+（不限 ROM 版本） | ColorOS 15–17 及同架构 OxygenOS / Realme UI |
 | 覆盖应用范围 | 第三方应用 + 系统预置应用 | 第三方应用（自动排除受 ROM 预置锁定的系统应用） |
 | 打包 / 写入风格 | 暗色图标 / ART+ 图标 / 莫奈取色 | 暗色 / ART+ / 莫奈（可独立或同时部署） |
@@ -68,13 +68,13 @@
 ## 使用说明
 
 > [!IMPORTANT]
-> 自 `v1.2` 起正式发行包切换为独立正式签名证书。从 `v1.0 / v1.1` 升级的用户请先在「设置 → 备份与还原」导出备份，**卸载旧版后再安装 `v1.2`** 并导入备份。
+> 自 `v1.2` 起正式发行包切换为独立正式签名证书（零内嵌私钥），普通模式同步升级为独立伴生图标包架构。从 `v1.0 / v1.1` 升级的用户请先在「设置 → 备份与还原」导出备份，**卸载旧版后再安装 `v1.2`** 并导入备份。
 
 ### 普通模式
 1. 从 [Releases](https://github.com/zopulus/colorosicons/releases/latest) 安装 APK，确认「设置 → 工作模式」为**普通模式**。
 2. 在「图标补全」或「AI 重绘」中选择应用生成并暂存图标。
-3. 在「设置 → 图标包」选择**图标风格**（暗色图标 / ART+ 图标 / 莫奈取色）与**图标圆角**，构建并完成覆盖安装。
-4. 前往系统「设置 → 壁纸与个性化 → 图标风格」选用 **ColorOS 图标工坊**（覆盖重装后若桌面未立即刷新，切至其他样式再切回即可）。
+3. 在「设置 → 图标包」选择**图标风格**（暗色图标 / ART+ 图标 / 莫奈取色）与**图标圆角**，构建并安装伴生图标包。
+4. 前往系统「设置 → 壁纸与个性化 → 图标风格」选用 **ColorOS 图标工坊**（更新伴生图标包后若桌面未立即刷新，切至其他样式再切回即可）。
 
 ### ROOT 模式
 1. 在 Root 管理器中授予超级用户权限，并在「设置 → 工作模式」切换至 **ROOT 模式**。
@@ -94,7 +94,7 @@ cd colorosicons
 
 Windows PowerShell 请执行 `.\gradlew.bat assembleRelease`，产物输出至 `app/build/outputs/apk/release/app-release.apk`（单元测试可执行 `.\gradlew.bat testReleaseUnitTest`）。
 
-如需使用自定义正式签名证书打包，可在已被 Git 忽略的 `local.properties` 中配置 `signing.storeFile`、`signing.storePassword`、`signing.keyAlias`、`signing.keyPassword`；构建脚本会自动同步 APK 内嵌的 `self_signer.pk8` / `self_signer.der`，确保普通模式端侧自签名覆盖更新与安装包签名一致（未配置时默认回退至仓库内置开发证书 `app/cosicons.jks`）。
+如需使用自定义正式签名证书打包，可在已被 Git 忽略的 `local.properties` 中配置 `signing.storeFile`、`signing.storePassword`、`signing.keyAlias`、`signing.keyPassword`（未配置时默认回退至仓库内置开发证书 `app/cosicons.jks`，签名私钥仅用于宿主编译期签名主应用，不会导出或内嵌至 APK）。
 
 ## 开源致谢
 

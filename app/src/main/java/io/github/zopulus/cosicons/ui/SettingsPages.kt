@@ -511,7 +511,7 @@ fun SettingsHomePage(
                         color = COUITheme.colorScheme.labelPrimary,
                     )
                     Text(
-                        text = "无需 Root，本应用自身即为图标包，支持暗色图标、ART+ 图标、莫奈取色三种风格及全局圆角裁剪。",
+                        text = "无需 Root，端侧本地构建并安装无桌面图标的独立伴生图标包，支持暗色图标、ART+ 图标、莫奈取色三种风格及全局圆角裁剪。",
                         fontSize = 13.5.sp,
                         lineHeight = 20.sp,
                         color = COUITheme.colorScheme.labelSecondary,
@@ -2165,7 +2165,7 @@ private fun BackupRestoreSubPage(
                             ArrowPreference(
                                 title = "从外部文件导入备份",
                                 summary = if (isNormalMode) {
-                                    "选择备份包导入至本应用图标包并重新构建安装"
+                                    "选择备份包导入至伴生图标包并重新构建安装"
                                 } else {
                                     "选择备份包或图标模块写入系统目录并刷新桌面"
                                 },
@@ -2240,7 +2240,7 @@ private fun BackupRestoreSubPage(
             title = if (isNormalMode) "导入图标包备份" else "还原至系统目录",
             summary = sameModeBk?.let {
                 if (isNormalMode) {
-                    "确定将备份（${it.displayTime}，共 ${it.appCount} 款应用）导入至本应用图标包并构建更新吗？"
+                    "确定将备份（${it.displayTime}，共 ${it.appCount} 款应用）导入至伴生图标包并构建更新吗？"
                 } else {
                     "确定将备份（${it.displayTime}，共 ${it.appCount} 款应用）写入系统图标目录并刷新桌面吗？"
                 }
@@ -2504,8 +2504,8 @@ private fun PackStatusSubPage(
                             }
                             item(key = "pack_reset_initial") {
                                 BasicComponent(
-                                    title = "恢复重装为初始状态",
-                                    summary = "移除全部适配图标与全局圆角形状，重新安装恢复初始状态",
+                                    title = "恢复为初始状态",
+                                    summary = "清空全部适配图标与圆角设置，并卸载伴生图标包恢复初始状态",
                                     titleColor = BasicComponentDefaults.titleColor(
                                         color = COUITheme.colorScheme.error,
                                     ),
@@ -2714,8 +2714,8 @@ private fun PackStatusSubPage(
 
         OverlayDialog(
             show = showResetInitialConfirm,
-            title = "恢复重装为初始状态",
-            summary = "确定移除本应用图标包内全部已写入的适配图标与全局圆角形状，并重新安装恢复为初始状态吗？",
+            title = "恢复为初始状态",
+            summary = "确定清空全部已暂存与已适配的图标及圆角设置，并卸载已安装的伴生图标包恢复初始状态吗？",
             onDismissRequest = { showResetInitialConfirm = false },
         ) {
             DialogButtonBar(
@@ -2724,7 +2724,7 @@ private fun PackStatusSubPage(
                     onClick = { showResetInitialConfirm = false },
                 ),
                 positive = DialogButtonBarAction(
-                    text = "恢复重装",
+                    text = "恢复初始",
                     onClick = {
                         showResetInitialConfirm = false
                         selecting = false

@@ -631,7 +631,7 @@ object RootDeployer {
     }
 
     private fun isCosIconsSelfPackage(pkg: String, selfPkg: String): Boolean =
-        pkg == selfPkg
+        pkg == selfPkg || pkg == CompanionIconPackBuilder.COMPANION_PACK_PACKAGE
 
     private fun loadOfficialModesCache(context: Context): HashMap<String, Int> {
         val map = HashMap<String, Int>(256)
@@ -2342,7 +2342,7 @@ object RootDeployer {
                   for d in "$uxRoot"/*; do
                     [ -d "${'$'}d" ] || continue
                     pkg=${'$'}(basename "${'$'}d")
-                    if [ "${'$'}pkg" = "$selfPkg" ]; then continue; fi
+                    if [ "${'$'}pkg" = "$selfPkg" ] || [ "${'$'}pkg" = "${CompanionIconPackBuilder.COMPANION_PACK_PACKAGE}" ]; then continue; fi
                     if ls "${'$'}d"/*.png >/dev/null 2>&1; then
                       mkdir -p "${stageDir.absolutePath}/${'$'}pkg"
                       cp -f "${'$'}d"/*.png "${stageDir.absolutePath}/${'$'}pkg/" 2>/dev/null || true

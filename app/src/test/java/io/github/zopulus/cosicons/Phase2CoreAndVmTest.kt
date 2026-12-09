@@ -12,9 +12,11 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import com.android.apksig.ApkVerifier
 import io.github.zopulus.cosicons.core.AiRedrawBackend
 import io.github.zopulus.cosicons.core.AppIconEntry
 import io.github.zopulus.cosicons.core.CompanionIconPackBuilder
+import io.github.zopulus.cosicons.core.IconPackCornerPreset
 import io.github.zopulus.cosicons.core.IconPackStyle
 import io.github.zopulus.cosicons.core.IconTargetMode
 import io.github.zopulus.cosicons.core.OnnxSalientSegmenter
@@ -83,6 +85,7 @@ class Phase2CoreAndVmTest {
         File(app.filesDir, "module_stage").deleteRecursively()
         File(app.filesDir, "generated_uxicons").deleteRecursively()
         File(app.filesDir, "iconpack_stage").deleteRecursively()
+        File(app.filesDir, "companion_pack_signer").deleteRecursively()
         File(app.filesDir, "folder_backups").deleteRecursively()
     }
 
@@ -855,5 +858,119 @@ class Phase2CoreAndVmTest {
         assertNull("IHDR 有效但数据体截断损坏的 PNG 必须安全返回 null", truncRes)
         assertTrue(truncOpens.get() >= 1)
         assertEquals("所有已打开的损坏输入流均必须正确关闭", truncOpens.get(), truncCloses.get())
+    }
+
+    // =========================================================================
+    // Item 9: 独立伴生图标包构建、APK v2/v3 签名校验、密钥备份还原与主包零内嵌私钥保证
+    // =========================================================================
+    @Test(timeout = 35_000L)
+    fun item9_standaloneCompanionPack_buildsValidV2V3SignedApkWithZeroEmbeddedPrivateKey() {
+        val assetNames = app.assets.list("").orEmpty().toList()
+        assertFalse(
+            "主应用 assets 严禁内嵌任何 .pk8 或 .der 签名密钥文件: $assetNames",
+            assetNames.any { it.endsWith(".pk8", ignoreCase = true) || it.endsWith(".der", ignoreCase = true) },
+        )
+
+        val darkPng = makeSolidPngBytes(Color.rgb(42, 48, 58), w = 240, h = 240)
+        val monetMaskBmp = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888).apply {
+            val c = Canvas(this)
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+            c.drawCircle(120f, 120f, 70f, p)
+        }
+        val monetPng = ByteArrayOutputStream().use { bos ->
+            monetMaskBmp.compress(Bitmap.CompressFormat.PNG, 100, bos)
+            bos.toByteArray()
+        }
+        monetMaskBmp.recycle()
+
+        val darkStageDir = File(app.filesDir, "iconpack_stage/dark").apply { mkdirs() }
+        val monetStageDir = File(app.filesDir, "iconpack_stage/monet").apply { mkdirs() }
+        File(darkStageDir, "com.demo.chat.png").writeBytes(darkPng)
+        File(monetStageDir, "com.demo.chat.png").writeBytes(monetPng)
+
+        // 1. Build HYPERELLIPSE DARK standalone companion APK & verify v2+v3 signatures + structure
+        val darkApk = CompanionIconPackBuilder.buildSignedIconPackApk(
+            context = app,
+            packStyle = IconPackStyle.DARK,
+            cornerPreset = IconPackCornerPreset.HYPERELLIPSE,
+        ).getOrThrow()
+        assertTrue(darkApk.isFile && darkApk.length() > 1024L)
+
+        val darkVerify = ApkVerifier.Builder(darkApk)
+            .setMinCheckedPlatformVersion(24)
+            .build()
+            .verify()
+        assertTrue(
+            "独立伴生图标包必须通过 apksig 签名校验: verified=${darkVerify.isVerified}, v2=${darkVerify.isVerifiedUsingV2Scheme}, v3=${darkVerify.isVerifiedUsingV3Scheme}, v31=${darkVerify.isVerifiedUsingV31Scheme}, allErrors=${darkVerify.allErrors}",
+            darkVerify.isVerified && darkVerify.isVerifiedUsingV2Scheme && darkVerify.isVerifiedUsingV3Scheme,
+        )
+        val firstCertDer = darkVerify.signerCertificates.single().encoded
+
+        ZipFile(darkApk).use { zf ->
+            val names = zf.entries().asSequence().map { it.name }.toSet()
+            assertTrue(names.contains("resources.arsc"))
+            assertTrue(names.contains("AndroidManifest.xml"))
+            assertTrue(names.contains("res/xml/appfilter.xml"))
+            assertTrue(names.contains("assets/appfilter.xml"))
+            assertTrue(names.contains("res/drawable-nodpi/ic_pack_logo.png"))
+            assertTrue(names.contains("res/drawable-nodpi/ic_pack_umask.png"))
+            assertTrue(names.contains("res/drawable-nodpi/ic_pack_u0001.png"))
+            assertFalse(
+                "伴生图标包必须为纯资源无代码包，不得包含任何 .dex / .so / .pk8",
+                names.any { it.endsWith(".dex") || it.endsWith(".so") || it.endsWith(".pk8") || it.endsWith(".der") },
+            )
+            val arscEntry = zf.getEntry("resources.arsc")
+            assertEquals("resources.arsc 必须以 STORED 无压缩方式存储", ZipEntry.STORED, arscEntry.method)
+            val plainXml = zf.getInputStream(zf.getEntry("assets/appfilter.xml")).readBytes().toString(Charsets.UTF_8)
+            assertTrue(plainXml.contains("com.demo.chat"))
+            assertTrue(plainXml.contains("ic_pack_umask"))
+            assertTrue(plainXml.contains("cosicons_style=\"DARK\""))
+        }
+
+        // 2. Build MONET CIRCLE standalone companion APK & verify day+night drawables + identical local signer
+        val monetApk = CompanionIconPackBuilder.buildSignedIconPackApk(
+            context = app,
+            packStyle = IconPackStyle.MONET,
+            cornerPreset = IconPackCornerPreset.CIRCLE,
+        ).getOrThrow()
+        val monetVerify = ApkVerifier.Builder(monetApk)
+            .setMinCheckedPlatformVersion(24)
+            .build()
+            .verify()
+        assertTrue(monetVerify.isVerified && monetVerify.isVerifiedUsingV2Scheme && monetVerify.isVerifiedUsingV3Scheme)
+        assertTrue(
+            "同一设备重复构建伴生图标包必须复用相同的本地签名证书以支持免卸载覆盖更新",
+            firstCertDer.contentEquals(monetVerify.signerCertificates.single().encoded),
+        )
+        ZipFile(monetApk).use { zf ->
+            val names = zf.entries().asSequence().map { it.name }.toSet()
+            assertTrue(names.contains("res/drawable-nodpi/ic_pack_u0001.png"))
+            assertTrue(names.contains("res/drawable-night-nodpi/ic_pack_u0001.png"))
+        }
+
+        // 3. Backup -> wipe local signer -> restore backup -> rebuilt companion APK retains original certificate
+        val backupItem = CompanionIconPackBuilder.backupNormalPackData(
+            context = app,
+            packStyle = IconPackStyle.MONET,
+            cornerPreset = IconPackCornerPreset.CIRCLE,
+        ).getOrThrow()
+        File(app.filesDir, "companion_pack_signer").deleteRecursively()
+        File(app.filesDir, "iconpack_stage").deleteRecursively()
+
+        CompanionIconPackBuilder.importLocalBackupIntoPackStage(app, backupItem.fileName).getOrThrow()
+        val restoredApk = CompanionIconPackBuilder.buildSignedIconPackApk(
+            context = app,
+            packStyle = IconPackStyle.MONET,
+            cornerPreset = IconPackCornerPreset.CIRCLE,
+        ).getOrThrow()
+        val restoredVerify = ApkVerifier.Builder(restoredApk)
+            .setMinCheckedPlatformVersion(24)
+            .build()
+            .verify()
+        assertTrue(restoredVerify.isVerified)
+        assertTrue(
+            "从备份还原后重新构建的伴生图标包应保持原本地签名证书一致",
+            firstCertDer.contentEquals(restoredVerify.signerCertificates.single().encoded),
+        )
     }
 }

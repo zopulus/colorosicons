@@ -5,11 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
-import android.widget.Toast
 import io.github.zopulus.cosicons.core.AppDiagnosticLogger
 import io.github.zopulus.cosicons.core.RootDeployer
 import io.github.zopulus.cosicons.core.WorkMode
-import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 class PackageInstallReceiver : BroadcastReceiver() {
@@ -18,20 +16,9 @@ class PackageInstallReceiver : BroadcastReceiver() {
         if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         val appCtx = context.applicationContext
         val prefs = appCtx.getSharedPreferences("monet_prefs", Context.MODE_PRIVATE)
-        val toastAtMs = prefs.getLong("pending_self_pack_toast_at_ms", 0L)
-        val legacyToast = prefs.getBoolean("pending_self_pack_toast", false)
-        if (toastAtMs != 0L || legacyToast) {
-            prefs.edit()
-                .remove("pending_self_pack_toast_at_ms")
-                .remove("pending_self_pack_toast")
-                .apply()
-            val ageMs = System.currentTimeMillis() - toastAtMs
-            if ((toastAtMs > 0L && ageMs in 0L..600_000L) || (toastAtMs == 0L && legacyToast)) {
-                Toast.makeText(appCtx, "本应用图标包资源已更新", Toast.LENGTH_SHORT).show()
-            }
-        }
-
         val isRootMode = prefs.getString("work_mode", WorkMode.NORMAL.name) == WorkMode.ROOT.name
+        if (!isRootMode) return
+
         val pending = goAsync()
         val finished = AtomicBoolean(false)
         fun finishOnce() {
@@ -46,12 +33,11 @@ class PackageInstallReceiver : BroadcastReceiver() {
 
         Thread({
             try {
-                runCatching { File(appCtx.cacheDir, "shared_apks/CosIcons_SelfIconPack.apk").delete() }
-                if (isRootMode && RootDeployer.checkRootAccess()) {
+                if (RootDeployer.checkRootAccess()) {
                     RootDeployer.ensureSelfUxIcons(appCtx)
                 }
             } catch (t: Throwable) {
-                AppDiagnosticLogger.warn("InstallReceiver", "应用覆盖安装后自同步异常", t)
+                AppDiagnosticLogger.warn("InstallReceiver", "应用更新后同步自身暗色图标异常", t)
             } finally {
                 mainHandler.removeCallbacks(watchdog)
                 finishOnce()

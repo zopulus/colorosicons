@@ -553,12 +553,12 @@ fun OnDeviceIconPage(
                                 subtitle = when (adaptedTab) {
                                     AdaptedFilterTab.UNADAPTED -> "当前类型下没有待适配的应用"
                                     AdaptedFilterTab.ADAPTED -> if (isNormalMode) {
-                                        "将暂存图标写入本应用后，已包含的应用会显示在此处"
+                                        "将暂存图标写入伴生图标包并安装后，已包含的应用会显示在此处"
                                     } else {
                                         "当前类型下尚无已适配应用"
                                     }
                                     AdaptedFilterTab.STAGED -> if (isNormalMode) {
-                                        "在预览页或多选底栏点击「加入图标包」，即可写入本应用图标包"
+                                        "在预览页或多选底栏点击「加入图标包」，即可编译安装伴生图标包"
                                     } else {
                                         "在预览页或多选底栏点击「加入模块」，选好后在此统一打包导出"
                                     }
